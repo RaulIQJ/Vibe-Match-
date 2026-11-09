@@ -225,3 +225,5 @@ __marimo__/
 data/raw/
 *.db
 data/user/
+data/cache/
+data/catalog/
