@@ -97,6 +97,16 @@ def artist_top_tracks(artist, limit=25):
     } for t in items]
 
 
+def track_info(artist, track):
+    """{listeners, playcount, mbid} for one song. Zeros if Last.fm doesn't know it."""
+    info = call("track.getInfo", artist=artist, track=track).get("track", {})
+    return {
+        "listeners": int(info.get("listeners", 0)),
+        "playcount": int(info.get("playcount", 0)),
+        "mbid": info.get("mbid") or None,
+    }
+
+
 def artist_top_tags(artist, limit=10):
     """[(tag, weight 0-100), ...] — genre/mood labels listeners put on this artist."""
     data = call("artist.getTopTags", artist=artist)

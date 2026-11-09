@@ -35,6 +35,11 @@ def normalize(text):
     return " ".join(text.split())
 
 
+def track_keys(df):
+    """The ID we match songs on: 'junior h :: piensalo'. Works on any table with artist + track_name."""
+    return df["artist"].map(normalize) + " :: " + df["track_name"].map(normalize)
+
+
 def get_listening_history(user="me"):
     """Where taste comes from. Today: the Spotify top-tracks CSV. Later: Last.fm or a data-export upload."""
     return pd.read_csv(TOP_TRACKS_CSV)
@@ -95,25 +100,56 @@ def build_track_table(artists):
                 "artist_is_seed": artist["is_seed"],
                 "artist_score": artist["score"],
                 "tags": artist["tags"],
+                "source": "lastfm_top",
             })
     tracks = pd.DataFrame(rows)
 
     # Same song can show up twice (e.g. 'Ella' and 'Ella - Live'); keep the most listened version
-    tracks["track_key"] = tracks["artist"].map(normalize) + " :: " + tracks["track_name"].map(normalize)
+    tracks["track_key"] = track_keys(tracks)
     tracks = (tracks.sort_values("listeners", ascending=False)
                     .drop_duplicates("track_key")
                     .reset_index(drop=True))
     return tracks
 
 
+def add_my_tracks(tracks, history, artists):
+    """Guarantee my own top tracks are in the catalog, and copy over the Spotify IDs we already have.
+
+    Rows added here get source='my_history' so the offline evaluation can leave them out:
+    a hold-out test is meaningless if the songs being hidden were put in the catalog on purpose.
+    """
+    mine = history.assign(track_key=track_keys(history)).drop_duplicates("track_key")
+    artist_rows = artists.set_index("artist")
+
+    new_rows = []
+    for _, row in mine[~mine["track_key"].isin(tracks["track_key"])].iterrows():
+        artist = artist_rows.loc[row["artist"]]
+        new_rows.append({
+            **lastfm.track_info(row["artist"], row["track_name"]),
+            "track_name": row["track_name"],
+            "artist": row["artist"],
+            "artist_is_seed": True,
+            "artist_score": artist["score"],
+            "tags": artist["tags"],
+            "source": "my_history",
+            "track_key": row["track_key"],
+        })
+    tracks = pd.concat([tracks, pd.DataFrame(new_rows)], ignore_index=True)
+
+    by_key = mine.set_index("track_key")
+    tracks["spotify_id"] = tracks["track_key"].map(by_key["track_id"])
+    tracks["isrc"] = tracks["track_key"].map(by_key["isrc"])
+    print(f"\nAdded {len(new_rows)} of my own top tracks that Last.fm's lists missed.")
+    return tracks
+
+
 def report_coverage(history, tracks, artists):
-    """How many of my own top tracks / artists are in the new catalog? (Kaggle got ~2%.)"""
+    """How many of my own top tracks / artists did Last.fm find on its own? (Kaggle got ~2%.)"""
     catalog_keys = set(tracks["track_key"])
     catalog_artists = {normalize(a) for a in artists["artist"]}
-    history = history.copy()
-    history["track_key"] = history["artist"].map(normalize) + " :: " + history["track_name"].map(normalize)
+    history = history.assign(track_key=track_keys(history))
 
-    print("\nCoverage of my top tracks in the new catalog:")
+    print("\nCoverage of my top tracks from Last.fm alone:")
     for time_range, subset in history.groupby("time_range", sort=False):
         found = subset["track_key"].isin(catalog_keys).sum()
         print(f"  {time_range:12} {found}/{len(subset)} tracks")
@@ -121,7 +157,7 @@ def report_coverage(history, tracks, artists):
           f"/{history['artist'].nunique()} with tags + similar artists")
 
     missing = history[~history["track_key"].isin(catalog_keys)].drop_duplicates("track_key").head(8)
-    print("\nA few top tracks still missing (not in their artist's Last.fm top tracks):")
+    print("\nA few top tracks Last.fm's lists missed:")
     for _, row in missing.iterrows():
         print(f"  - {row['track_name']} — {row['artist']}")
 
@@ -138,13 +174,15 @@ def main():
     artists = build_artist_table(seeds, similar)
     tracks = build_track_table(artists)
 
+    # Measure coverage first: after add_my_tracks it would be 100% by construction
+    report_coverage(history, tracks, artists)
+    tracks = add_my_tracks(tracks, history, artists)
+
     os.makedirs(OUT_DIR, exist_ok=True)
     artists.to_csv(f"{OUT_DIR}/core_artists.csv", index=False)
     tracks.to_csv(f"{OUT_DIR}/core_tracks.csv", index=False)
     print(f"\nCatalog: {len(artists)} artists, {len(tracks)} unique tracks "
           f"-> {OUT_DIR}/core_artists.csv, core_tracks.csv")
-
-    report_coverage(history, tracks, artists)
 
 
 if __name__ == "__main__":
