@@ -97,6 +97,9 @@ def build_track_table(artists):
         for t in lastfm.artist_top_tracks(artist["artist"], limit=TRACKS_PER_ARTIST):
             rows.append({
                 **t,
+                # Use the artist table's spelling (e.g. Spotify's 'Los Enanitos Verdes', not Last.fm's
+                # 'Enanitos Verdes') so every track links back to its artist
+                "artist": artist["artist"],
                 "artist_is_seed": artist["is_seed"],
                 "artist_score": artist["score"],
                 "tags": artist["tags"],

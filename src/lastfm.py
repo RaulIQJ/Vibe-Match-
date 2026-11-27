@@ -2,7 +2,9 @@
 import hashlib
 import json
 import os
+import re
 import time
+import unicodedata
 
 import requests
 from dotenv import load_dotenv
@@ -70,6 +72,30 @@ def call(method, **params):
     return data
 
 
+def _words(name):
+    """'Los Enanitos Verdes' -> {'los', 'enanitos', 'verdes'} (no accents, no punctuation)."""
+    text = unicodedata.normalize("NFKD", name)
+    text = "".join(c for c in text if not unicodedata.combining(c)).casefold()
+    return set(re.sub(r"[^\w]+", " ", text).split())
+
+
+def _artist_call(method, artist, result_key, **params):
+    """Call an artist.* method, but undo autocorrect when it jumps to a *different* artist.
+
+    Autocorrect fixes typos, but it turned 'LUCKI' (Chicago rapper) into 'Lucky Twice' (Swedish pop):
+    wrong top tracks, and tags mixing both acts. Last.fm reports the name it answered for in '@attr'.
+    If one name's words contain the other's ('Los Enanitos Verdes' -> 'Enanitos Verdes') it's a spelling
+    fix; otherwise ask again without autocorrect. Used for top tracks and tags, not similar artists.
+    """
+    data = call(method, artist=artist, **params)
+    answered = data.get(result_key, {}).get("@attr", {}).get("artist")
+    if answered:
+        asked, got = _words(artist), _words(answered)
+        if not (asked <= got or got <= asked):
+            data = call(method, artist=artist, autocorrect=0, **params)
+    return data
+
+
 def _as_list(value):
     """Last.fm returns a bare object instead of a list when there's only one item."""
     if value is None:
@@ -79,6 +105,8 @@ def _as_list(value):
 
 def similar_artists(artist, limit=30):
     """[(name, match 0-1), ...] — artists whose listeners overlap with this one."""
+    # No autocorrect guard here: for LUCKI, the autocorrected similar list was the right one (Young Thug,
+    # Future, Playboi Carti), and without autocorrect Last.fm returned nothing.
     data = call("artist.getSimilar", artist=artist, limit=limit)
     items = _as_list(data.get("similarartists", {}).get("artist"))
     return [(a["name"], float(a.get("match", 0))) for a in items]
@@ -86,7 +114,7 @@ def similar_artists(artist, limit=30):
 
 def artist_top_tracks(artist, limit=25):
     """[{track_name, artist, listeners, playcount, mbid}, ...] — the artist's most played songs."""
-    data = call("artist.getTopTracks", artist=artist, limit=limit)
+    data = _artist_call("artist.getTopTracks", artist, "toptracks", limit=limit)
     items = _as_list(data.get("toptracks", {}).get("track"))
     return [{
         "track_name": t["name"],
@@ -116,6 +144,6 @@ def track_info(artist, track):
 
 def artist_top_tags(artist, limit=10):
     """[(tag, weight 0-100), ...] — genre/mood labels listeners put on this artist."""
-    data = call("artist.getTopTags", artist=artist)
+    data = _artist_call("artist.getTopTags", artist, "toptags")
     items = _as_list(data.get("toptags", {}).get("tag"))
     return [(t["name"].lower(), int(t.get("count", 0))) for t in items[:limit]]
