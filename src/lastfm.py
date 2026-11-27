@@ -97,6 +97,13 @@ def artist_top_tracks(artist, limit=25):
     } for t in items]
 
 
+def similar_tracks(artist, track, limit=100):
+    """[(artist, track, match 0-1), ...] — songs Last.fm listeners play alongside this one."""
+    data = call("track.getSimilar", artist=artist, track=track, limit=limit)
+    items = _as_list(data.get("similartracks", {}).get("track"))
+    return [(t.get("artist", {}).get("name", ""), t["name"], float(t.get("match", 0))) for t in items]
+
+
 def track_info(artist, track):
     """{listeners, playcount, mbid} for one song. Zeros if Last.fm doesn't know it."""
     info = call("track.getInfo", artist=artist, track=track).get("track", {})

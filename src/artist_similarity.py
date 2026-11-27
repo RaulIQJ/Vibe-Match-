@@ -15,7 +15,7 @@ SIMILAR_LIMIT = 100        # ask Last.fm for more neighbors than the builder did
 W_LASTFM, W_TAGS = 0.6, 0.4  # co-listening is the stronger signal; tags fill in when Last.fm has no link
 
 
-def lastfm_matrix(names):
+def lastfm_matrix(names, verbose=True):
     """Square matrix of Last.fm 'match' (0-1) between every pair of catalog artists, 0 if not linked.
 
     Last.fm's lists aren't symmetric (A may list B but not the reverse), so take the larger of the two.
@@ -23,7 +23,7 @@ def lastfm_matrix(names):
     position = {normalize(n): i for i, n in enumerate(names)}
     matrix = np.zeros((len(names), len(names)))
     for i, name in enumerate(names):
-        if i % 50 == 0:
+        if verbose and i % 50 == 0:
             print(f"  Last.fm neighbors {i}/{len(names)}")
         for other, match in lastfm.similar_artists(name, limit=SIMILAR_LIMIT):
             j = position.get(normalize(other))
@@ -43,13 +43,13 @@ def tag_matrix(names, tags):
     return cosine_similarity(vectors)
 
 
-def artist_similarity(artists):
+def artist_similarity(artists, verbose=True):
     """Return {'combined', 'lastfm', 'tags'}: three artist x artist tables (values 0-1).
 
     'combined' is what the recommender ranks by; the other two are kept so explanations can say why.
     """
     names = artists["artist"].tolist()
-    lfm = lastfm_matrix(names)
+    lfm = lastfm_matrix(names, verbose)
     tag = tag_matrix(names, artist_tags(artists))
 
     combined = W_LASTFM * lfm + W_TAGS * tag
