@@ -31,11 +31,12 @@ FUZZY_THRESHOLD = 0.85     # how similar two titles must be (0-1) to count as th
 
 _last_call = 0.0
 _searches_made = 0
+_blocked = False  # set after a 429: no more API calls this run, but cached lookups still work
 max_searches = DEFAULT_MAX_SEARCHES
 
 
 class StopSearching(Exception):
-    """Raised to end the run early (rate limit or budget used up). Progress is kept."""
+    """Raised when a search would need the API but we can't call it (rate limit or budget used up)."""
 
 
 def get_client():
@@ -55,7 +56,9 @@ def search(sp, query):
         with open(path, encoding="utf-8") as f:
             return json.load(f)
 
-    global _last_call, _searches_made
+    global _last_call, _searches_made, _blocked
+    if _blocked:
+        raise StopSearching("Spotify rate limit hit earlier this run")
     if _searches_made >= max_searches:
         raise StopSearching(f"used this run's budget of {max_searches} searches")
 
@@ -73,6 +76,7 @@ def search(sp, query):
             if e.http_status == 429:
                 # Never retry a 429: retrying makes it worse, and the block can last a day.
                 # (spotipy often drops the Retry-After header, so we can't always say how long.)
+                _blocked = True
                 retry_after = e.headers.get("Retry-After")
                 wait_for = f"{retry_after}s" if retry_after else "unknown, often ~24h"
                 raise StopSearching(f"Spotify rate limit hit (retry after: {wait_for})")
@@ -151,21 +155,30 @@ def main():
     print(f"{len(todo)} tracks need a Spotify ID (this run makes at most {max_searches} searches)...")
 
     sp = get_client()
+    stopped, skipped = None, 0
     try:
         for n, i in enumerate(todo, start=1):
-            item, kind = match_track(sp, tracks.at[i, "artist"], tracks.at[i, "track_name"])
+            try:
+                item, kind = match_track(sp, tracks.at[i, "artist"], tracks.at[i, "track_name"])
+            except StopSearching as e:
+                # Can't search this one now, but keep going: later tracks may be in the cache
+                # (e.g. after build_catalog.py rewrote the CSV and every ID needs restoring)
+                stopped, skipped = stopped or str(e), skipped + 1
+                continue
             tracks.at[i, "spotify_match"] = kind
             if item:
                 tracks.at[i, "spotify_id"] = item["id"]
                 tracks.at[i, "isrc"] = item["isrc"]
                 tracks.at[i, "release_date"] = item["release_date"]
-            if n % 100 == 0:
+            if n % 500 == 0:
                 print(f"  {n}/{len(todo)}")
-    except StopSearching as e:
-        print(f"\nStopped early: {e}. Progress is saved; run again later to continue.")
     finally:
         # Save whatever we got, even if we stopped early
         tracks.to_csv(CATALOG_CSV, index=False)
+
+    if stopped:
+        print(f"\nStopped searching: {stopped}. {skipped} tracks left for the next run "
+              f"(cached ones were still restored).")
 
     counts = tracks["spotify_match"].value_counts(dropna=False)
     print(f"\nMatch results ({len(tracks)} tracks):")
