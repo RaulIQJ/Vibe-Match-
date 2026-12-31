@@ -67,10 +67,12 @@ def explain(query, cand, track_match, sims, tags):
     return "; ".join(reasons) or "popular in your catalog"
 
 
-def similar_songs(catalog, title, artist=None, k=10):
-    """Return (query row, table of the k best picks with score and 'why')."""
-    tracks, sims, tags = catalog["tracks"], catalog["sims"], catalog["tags"]
-    query = find_track(tracks, title, artist)
+def score_tracks(catalog, query):
+    """Score every catalog track against the query row. Returns (scores, track-level match), both per track.
+
+    Shared with evaluate.py, so the evaluation measures the same scorer the app uses.
+    """
+    tracks, sims = catalog["tracks"], catalog["sims"]
 
     # Last.fm's "similar tracks" for the query, lined up against catalog rows (0 where Last.fm has nothing)
     similar = {normalize(a) + " :: " + normalize(t): m
@@ -81,16 +83,40 @@ def similar_songs(catalog, title, artist=None, k=10):
     artist_sim = tracks["catalog_artist"].map(sims["combined"][qa]).fillna(0.0) if qa else 0.0
 
     scores = W_TRACK * track_match + W_ARTIST * artist_sim + W_POPULAR * tracks["popularity"]
-    scores[tracks["track_key"] == query["track_key"]] = -1  # never recommend the song itself
+    return scores, track_match
 
-    # Walk down the ranking, skipping artists that already have MAX_PER_ARTIST picks
+
+def pick_top(ranked, artists, k, max_per_artist=MAX_PER_ARTIST):
+    """Walk down a ranking of track ids, skipping artists that already have max_per_artist picks (None = no cap)."""
     picks, per_artist = [], {}
-    for i in scores.sort_values(ascending=False).index:
-        cand = tracks.loc[i]
-        who = cand["catalog_artist"] or cand["artist"]
-        if per_artist.get(who, 0) >= MAX_PER_ARTIST:
+    for i in ranked:
+        who = artists[i]
+        if max_per_artist is not None and per_artist.get(who, 0) >= max_per_artist:
             continue
         per_artist[who] = per_artist.get(who, 0) + 1
+        picks.append(i)
+        if len(picks) == k:
+            break
+    return picks
+
+
+def artist_labels(tracks):
+    """Who each track counts as for the per-artist cap."""
+    return tracks["catalog_artist"].where(tracks["catalog_artist"] != "", tracks["artist"])
+
+
+def similar_songs(catalog, title, artist=None, k=10):
+    """Return (query row, table of the k best picks with score and 'why')."""
+    tracks, sims, tags = catalog["tracks"], catalog["sims"], catalog["tags"]
+    query = find_track(tracks, title, artist)
+
+    scores, track_match = score_tracks(catalog, query)
+    scores[tracks["track_key"] == query["track_key"]] = -1  # never recommend the song itself
+    ranked = scores.sort_values(ascending=False, kind="stable").index  # ties keep catalog order
+
+    picks = []
+    for i in pick_top(ranked, artist_labels(tracks), k):
+        cand = tracks.loc[i]
         picks.append({
             "track_name": cand["track_name"],
             "artist": cand["artist"],
@@ -98,8 +124,6 @@ def similar_songs(catalog, title, artist=None, k=10):
             "on_spotify": pd.notna(cand["spotify_id"]),
             "why": explain(query, cand, track_match[i], sims, tags),
         })
-        if len(picks) == k:
-            break
     return query, pd.DataFrame(picks)
 
 
