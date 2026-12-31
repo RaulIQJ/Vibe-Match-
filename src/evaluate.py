@@ -2,6 +2,8 @@
 
 Usage: python src/evaluate.py          (plan: notes/EVAL_PLAN.md)
 
+Runs offline: it only reads cached Last.fm data. Run fetch_similar.py first to fill the cache.
+
 The 20 test tracks are picked once, saved, and then left alone: here they are never queries,
 targets or candidates.
 """
@@ -25,6 +27,9 @@ N_FOLDS = 4
 K = 10
 POOL_K = 50
 RANDOM_SEEDS = 20
+RESAMPLES = 2000
+NO_SIGNAL = "No track signal (not the real scorer)"
+CAPPED = "Same artist, capped"
 
 
 # ---------------------------------------------------------------- data and split
@@ -106,21 +111,11 @@ def has_similar_tracks(row):
     return os.path.exists(lastfm._cache_path("track.getSimilar", params))
 
 
-def fetch_similar_tracks(tracks, query_ids):
-    """Fetch what isn't cached yet (paced by the client). Stop at the first refusal: don't keep asking.
-
-    Returns (number of queries with data on disk, the refusal message or None).
-    """
-    refusal = None
-    for i in query_ids:
-        row = tracks.loc[i]
-        if refusal or has_similar_tracks(row):
-            continue
-        try:
-            lastfm.similar_tracks(row["artist"], row["track_name"])
-        except RuntimeError as error:
-            refusal = str(error)
-    return sum(has_similar_tracks(tracks.loc[i]) for i in query_ids), refusal
+def block_network():
+    """Make any attempt to reach Last.fm fail loudly instead of sending a request."""
+    def refuse(*args, **kwargs):
+        raise RuntimeError("evaluate.py is offline, but something isn't cached. Run the pipeline first.")
+    lastfm.requests.get = refuse
 
 
 # ---------------------------------------------------------------- methods: each ranks the candidates for a query
@@ -168,9 +163,9 @@ def make_methods(catalog, with_scorer):
     if with_scorer:
         methods[f"Similar Songs {W_TRACK}/{W_ARTIST}/{W_POPULAR}"] = method(
             score=lambda q: scorer(q, True), cap=MAX_PER_ARTIST)
-    methods["No track signal (not the real scorer)"] = method(
+    methods[NO_SIGNAL] = method(
         score=lambda q: scorer(q, False), cap=MAX_PER_ARTIST)
-    methods["Same artist, capped"] = method(order=same_artist_then_similar, cap=MAX_PER_ARTIST)
+    methods[CAPPED] = method(order=same_artist_then_similar, cap=MAX_PER_ARTIST)
     methods["Same artist, uncapped"] = method(order=same_artist_then_popular)
     methods["Most popular"] = method(score=lambda q: listeners)
     return methods
@@ -215,14 +210,16 @@ def list_stats(top_lists, labels, log_listeners):
 
 
 def evaluate_method(method, folds, labels, log_listeners):
-    rows = []
+    """Return (one row of metrics per fold, the lists behind them for the bootstrap)."""
+    rows, lists = [], []
     for fold in folds:
         tops = [pick_top(method["order"](q, fold["candidates"]), labels, K, method["cap"])
                 for q in fold["queries"]]
+        pooled = pooled_top(method, fold, labels)
         artists, novelty = list_stats(tops, labels, log_listeners)
-        rows.append([hit_rate(tops, fold["held"]), recall(pooled_top(method, fold, labels), fold["held"]),
-                     artists, novelty])
-    return np.array(rows)  # one row per fold: hit@10, recall@50, artists, log listeners
+        rows.append([hit_rate(tops, fold["held"]), recall(pooled, fold["held"]), artists, novelty])
+        lists.append({"tops": tops, "pooled": pooled})
+    return np.array(rows), lists  # columns: hit@10, recall@50, artists, log listeners
 
 
 def evaluate_random(folds, labels, log_listeners):
@@ -241,10 +238,86 @@ def evaluate_random(folds, labels, log_listeners):
 def evaluate_all(catalog, folds, with_scorer):
     labels = artist_labels(catalog["tracks"]).to_numpy()
     log_listeners = np.log1p(catalog["tracks"]["listeners"].to_numpy(dtype=float))
-    results = {name: evaluate_method(m, folds, labels, log_listeners)
-               for name, m in make_methods(catalog, with_scorer).items()}
+    results, lists = {}, {}
+    for name, m in make_methods(catalog, with_scorer).items():
+        results[name], lists[name] = evaluate_method(m, folds, labels, log_listeners)
     results["Random"] = evaluate_random(folds, labels, log_listeners)
-    return results
+    return results, lists
+
+
+# ---------------------------------------------------------------- paired bootstrap over held-out artists
+
+def artist_draws(tracks, folds):
+    """For each fold, how often each held-out track appears in each resample: array (resamples, |H|).
+
+    Artists are drawn with replacement; a track is counted as many times as its artist was drawn.
+    One draw covers all folds, and both methods are scored on the same draw (that's the pairing).
+    """
+    artist = tracks["catalog_artist"].to_numpy()
+    held_artists = sorted({artist[i] for f in folds for i in f["held"]})
+    position = {a: n for n, a in enumerate(held_artists)}
+    rng = np.random.default_rng([SEED, 1000])
+    counts = rng.multinomial(len(held_artists), [1 / len(held_artists)] * len(held_artists), size=RESAMPLES)
+    return [counts[:, [position[artist[i]] for i in f["held"]]] for f in folds], len(held_artists)
+
+
+def found_matrices(lists, folds):
+    """Per fold: in_top (queries x H): is held track t in query q's top 10? in_pool (H): is it in the top 50?"""
+    return [(np.array([[t in set(top) for t in fold["held"]] for top in fold_lists["tops"]]),
+             np.isin(fold["held"], fold_lists["pooled"]))
+            for fold, fold_lists in zip(folds, lists)]
+
+
+def resampled_metrics(found, weights):
+    """hit@10 and recall@50 (mean over folds) for every resample. A fold with an empty H is left out."""
+    hits, recalls = [], []
+    for (in_top, in_pool), w in zip(found, weights):
+        total = w.sum(axis=1)
+        empty = total == 0
+        present = (w > 0).astype(int)
+        # A hit is yes/no per query, so drawing an artist twice can't count twice here
+        hit = ((present @ in_top.T.astype(int)) > 0).mean(axis=1)
+        hits.append(np.where(empty, np.nan, hit))
+        recalls.append(np.where(empty, np.nan, (w @ in_pool) / np.maximum(total, 1)))
+    return {"hit@10": np.nanmean(hits, axis=0), "recall@50": np.nanmean(recalls, axis=0)}
+
+
+def compare(found_a, found_b, weights):
+    """metric -> (difference a - b on the real H, 2.5th percentile, 97.5th percentile)."""
+    real = [np.ones((1, w.shape[1]), dtype=int) for w in weights]
+    observed = {m: v[0] for m, v in resampled_metrics(found_a, real).items()}
+    observed_b = {m: v[0] for m, v in resampled_metrics(found_b, real).items()}
+    a, b = resampled_metrics(found_a, weights), resampled_metrics(found_b, weights)
+    return {m: (observed[m] - observed_b[m], *np.percentile(a[m] - b[m], [2.5, 97.5])) for m in a}
+
+
+def songs_found(found):
+    """Which held-out songs a method surfaced (folds don't share held-out songs, so just concatenate)."""
+    return {"hit@10": np.concatenate([in_top.any(axis=0) for in_top, _ in found]),
+            "recall@50": np.concatenate([in_pool for _, in_pool in found])}
+
+
+def print_bootstrap(tracks, folds, lists, scorer_name):
+    weights, n_artists = artist_draws(tracks, folds)
+    mine = found_matrices(lists[scorer_name], folds)
+    n_songs = sum(len(f["held"]) for f in folds)
+    print(f"\nPaired bootstrap: {RESAMPLES} resamples of {n_artists} held-out artists, {n_songs} held-out songs")
+    for other in (NO_SIGNAL, CAPPED):
+        theirs = found_matrices(lists[other], folds)
+        diffs, a, b = compare(mine, theirs, weights), songs_found(mine), songs_found(theirs)
+        print(f"\n{scorer_name} minus {other}")
+        for metric in ("recall@50", "hit@10"):
+            diff, low, high = diffs[metric]
+            verdict = "Similar Songs ahead" if low > 0 else "Similar Songs behind" if high < 0 else "no clear difference"
+            print(f"  {metric:10} {diff * 100:+5.1f} points  [95%: {low * 100:+.1f} to {high * 100:+.1f}]  {verdict}")
+            print(f"  {'':10} songs found: {a[metric].sum()} vs {b[metric].sum()}; "
+                  f"only Similar Songs {(a[metric] & ~b[metric]).sum()}, only the other {(b[metric] & ~a[metric]).sum()}")
+
+
+def print_fold_recall(results):
+    print(f"\n{'recall@50 by fold':38}" + "".join(f"{f'fold{n}':>8}" for n in range(1, N_FOLDS + 1)))
+    for name, rows in results.items():
+        print(f"{name:38}" + "".join(f"{v:8.1%}" for v in rows[:, 1]))
 
 
 # ---------------------------------------------------------------- sanity checks
@@ -261,7 +334,7 @@ def check(name, ok, detail=""):
         raise SystemExit("Sanity check failed; the numbers can't be trusted.")
 
 
-def sanity_checks(catalog, folds, split, results, with_scorer):
+def sanity_checks(catalog, folds, split, results, lists, with_scorer):
     tracks = catalog["tracks"]
     key, source = tracks["track_key"].to_numpy(), tracks["source"].to_numpy()
     test = set(split.loc[split["split"] == "test", "track_key"])
@@ -298,9 +371,19 @@ def sanity_checks(catalog, folds, split, results, with_scorer):
     check("an oracle that puts H on top scores 100%", min(oracle) == 1.0)
     check("with nothing held out the hit rate is 0", max(empty) == 0.0)
 
-    again = evaluate_all(catalog, folds, with_scorer)  # fresh caches, same seeds
+    again, _ = evaluate_all(catalog, folds, with_scorer)  # fresh caches, same seeds
     check("same seed gives identical numbers",
           all(np.array_equal(results[name], again[name]) for name in results))
+
+    weights, _ = artist_draws(tracks, folds)
+    real = [np.ones((1, w.shape[1]), dtype=int) for w in weights]
+    check("bootstrap on the real H reproduces the table",
+          all(np.isclose(resampled_metrics(found_matrices(lists[name], folds), real)[metric][0],
+                         results[name][:, column].mean())
+              for name in lists for column, metric in enumerate(("hit@10", "recall@50"))))
+    found = found_matrices(lists[CAPPED], folds)
+    check("a method compared with itself differs by exactly 0",
+          all(value == (0, 0, 0) for value in compare(found, found, weights).values()))
 
 
 # ---------------------------------------------------------------- report
@@ -320,22 +403,25 @@ def print_table(results, folds, current_name, with_scorer):
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
+    block_network()
     catalog, history = load_data()
     tracks = catalog["tracks"]
     split = load_split(tracks, history)
     folds = make_folds(tracks, history, split)
 
-    # Every non-test top track is a query in at least one fold; test tracks are never fetched
+    # Every non-test top track is a query in at least one fold
     query_ids = np.unique(np.concatenate([f["queries"] for f in folds]))
-    have, refusal = fetch_similar_tracks(tracks, query_ids)
+    have = sum(has_similar_tracks(tracks.loc[i]) for i in query_ids)
     with_scorer = have == len(query_ids)
-    print(f"Last.fm similar tracks: {have}/{len(query_ids)} queries")
-    if refusal:
-        print(f"  Stopped fetching: {refusal}")
+    print(f"Last.fm similar tracks cached: {have}/{len(query_ids)} queries")
 
-    results = evaluate_all(catalog, folds, with_scorer)
-    sanity_checks(catalog, folds, split, results, with_scorer)
-    print_table(results, folds, f"Similar Songs {W_TRACK}/{W_ARTIST}/{W_POPULAR}", with_scorer)
+    results, lists = evaluate_all(catalog, folds, with_scorer)
+    sanity_checks(catalog, folds, split, results, lists, with_scorer)
+    scorer_name = f"Similar Songs {W_TRACK}/{W_ARTIST}/{W_POPULAR}"
+    print_table(results, folds, scorer_name, with_scorer)
+    print_fold_recall(results)
+    if with_scorer:
+        print_bootstrap(tracks, folds, lists, scorer_name)
 
 
 if __name__ == "__main__":
