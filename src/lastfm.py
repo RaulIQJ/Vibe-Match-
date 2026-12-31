@@ -17,9 +17,19 @@ MIN_SECONDS_BETWEEN_CALLS = 0.25  # Last.fm asks for at most ~5 requests per sec
 
 # Last.fm error codes worth retrying (temporary problems); anything else is a real answer
 RETRYABLE_ERRORS = {8, 11, 16, 29}  # operation failed, service offline, temporary error, rate limit
-NOT_FOUND_ERROR = 6  # the artist/track doesn't exist on Last.fm; a valid answer, so it's cached
+NOT_FOUND_ERROR = 6  # the artist/track doesn't exist on Last.fm; a valid answer, so it's cached by default
+RATE_LIMIT_ERROR = 29
+CACHE_NOT_FOUND = True  # a bulk job can set this False so that no error response is ever saved
 
 _last_call = 0.0
+
+
+class LastfmError(RuntimeError):
+    """Last.fm answered with an error. `code` is its error number (e.g. 29 = rate limit, 33 = Pro required)."""
+
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
 
 
 def _cache_path(method, params):
@@ -50,6 +60,8 @@ def call(method, **params):
 
         try:
             response = requests.get(API_URL, params=query, timeout=15)
+            if response.status_code == 429:  # never retry this one, whatever the body says
+                raise LastfmError(f"Last.fm {method} hit the rate limit (HTTP 429)", RATE_LIMIT_ERROR)
             data = response.json()
         except (requests.RequestException, ValueError):
             time.sleep(2 ** attempt)
@@ -58,17 +70,24 @@ def call(method, **params):
         if data.get("error") in RETRYABLE_ERRORS:
             time.sleep(2 ** attempt)
             continue
+        if not response.ok and "error" not in data:  # a failed request must not be cached as an answer
+            time.sleep(2 ** attempt)
+            continue
         break
     else:
         raise RuntimeError(f"Last.fm {method} kept failing for {params}")
 
     # Only cache real answers. A bad API key must not get saved as if it were the result.
     if data.get("error") not in (None, NOT_FOUND_ERROR):
-        raise RuntimeError(f"Last.fm {method} failed: {data.get('message')}")
+        raise LastfmError(f"Last.fm {method} failed: {data.get('message')}", data["error"])
+    if data.get("error") == NOT_FOUND_ERROR and not CACHE_NOT_FOUND:
+        return data
 
     os.makedirs(CACHE_DIR, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
+    # Write to a temporary file, then rename: stopping mid-write can't leave a half-written cache entry
+    with open(path + ".tmp", "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False)
+    os.replace(path + ".tmp", path)
     return data
 
 
