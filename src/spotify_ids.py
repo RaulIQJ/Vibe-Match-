@@ -26,6 +26,16 @@ class SearchStopped(Exception):
     """No more searches for now. The mix stays unfinished and can be continued later."""
 
 
+def get_client():
+    """The same login as match_spotify.py (no browser needed), but this one tells a 429 from a server error.
+
+    spotipy reports every status on its retry list as a 429, and drops Retry-After. That list can't be empty, so it gets a number
+    that no server sends. Without this, one hiccup at Spotify would pause everything for a day.
+    """
+    return spotipy.Spotify(auth_manager=spotipy.SpotifyClientCredentials(), retries=0, status_retries=0, status_forcelist=[0],
+                           requests_timeout=15)
+
+
 def from_catalog(song):
     """(Spotify ID, ISRC) if the catalog already has them, None if the song was never searched."""
     if pd.isna(song["spotify_match"]):
@@ -80,7 +90,7 @@ class LookUp:
             raise SearchStopped(f"it used its {MAX_PER_MIX} searches")
         if self.earlier_today + self.made >= MAX_PER_DAY:
             raise SearchStopped(f"today's {MAX_PER_DAY} searches are used up (match_spotify.py's count too). Continue tomorrow")
-        self.client = self.client or ms.get_client()
+        self.client = self.client or get_client()
         self.made += 1
         try:
             return self.client.search(**query)

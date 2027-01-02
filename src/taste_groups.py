@@ -161,7 +161,8 @@ def top_artists(rows, group):
 def borderline(rows, moves, plan_text=""):
     """The artists I place myself: closest to the edge between two groups, and not given away anywhere."""
     shown = {a for group in {r["group"] for r in rows} for a in top_artists(rows, group)}
-    plan = f" {normalize(re.sub(r'[()\[\]]', ' ', plan_text))} "
+    plan = re.sub(r"[()\[\]]", " ", plan_text)
+    plan = f" {normalize(plan)} "
     able = [r for r in rows if r["liked"] and r["library_songs"] >= MIN_SONGS_ASKED and r["artist"] not in shown
             and r["artist"] not in moves and f" {normalize(r['artist'])} " not in plan]
     picked = sorted(able, key=lambda r: (r["margin"], r["artist"]))[:ASKED]

@@ -1,10 +1,14 @@
 """Looking up Spotify IDs with a fake Spotify: the limits, the stop at the first 429, and continuing later."""
+import json
+import logging
 import os
 import re
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest import mock
 
 import pandas as pd
@@ -13,6 +17,7 @@ import spotipy
 
 from tests.made_up import describe, fake_lastfm, world
 import daily_mix as dm
+import evaluate as ev
 import fetch_library as lib
 import match_spotify as ms
 import mix_db
@@ -57,7 +62,8 @@ class Offline(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.folder = folder.name
         for target, values in ((ms, {"CACHE_DIR": os.path.join(self.folder, "cache"), "MIN_SECONDS_BETWEEN_CALLS": 0, "_searches_made": 0,
-                                     "_blocked": False, "get_client": mock.Mock(side_effect=AssertionError("no real client in tests"))}),
+                                     "_blocked": False}),
+                               (si, {"get_client": mock.Mock(side_effect=AssertionError("no real client in tests"))}),
                                (ms.time, {"sleep": lambda seconds: None}),
                                (rate_limit, {"PAUSE_FILE": os.path.join(self.folder, "pause.json")})):
             patch = mock.patch.multiple(target, **values)
@@ -159,6 +165,78 @@ class Lookups(Offline):
                 look_up(song(f"Tema {n}"))
         self.assertEqual(len(waits), 3)
         self.assertGreater(min(waits), 0.8)
+
+
+class RealClient(Offline):
+    """The real spotipy client against a made-up server on this computer: what it does with errors is easy to get wrong."""
+
+    get_client = staticmethod(si.get_client)  # kept here, because Offline replaces it
+
+    def setUp(self):
+        super().setUp()
+        test = self
+        self.answers, self.asked = [], 0
+
+        class Server(BaseHTTPRequestHandler):
+            def reply(self, status, body, headers=None):
+                data = json.dumps(body).encode()
+                self.send_response(status)
+                for name, value in {"Content-Type": "application/json", "Content-Length": len(data), **(headers or {})}.items():
+                    self.send_header(name, str(value))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_POST(self):  # the login
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.reply(200, {"access_token": "made-up", "token_type": "Bearer", "expires_in": 3600})
+
+            def do_GET(self):
+                test.asked += 1
+                self.reply(*test.answers.pop(0))
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Server)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.address = f"http://127.0.0.1:{server.server_port}/"
+        logging.disable(logging.ERROR)  # spotipy logs every error it raises
+        self.addCleanup(logging.disable, logging.NOTSET)
+
+    def ask(self, *answers):
+        """Look up one song while the server gives these answers. Returns (the result or why it stopped, requests, paused?)."""
+        self.answers, self.asked = list(answers), 0
+        client = self.get_client()
+        client.prefix, client.auth_manager.OAUTH_TOKEN_URL = self.address, self.address + "token"
+        client.auth_manager.cache_handler = spotipy.MemoryCacheHandler()
+        try:
+            result = si.LookUp(client)(song(f"Tema {len(answers)} {answers[0][0]}"))
+        except si.SearchStopped as stop:
+            result = str(stop)
+        return result, self.asked, os.path.exists(rate_limit.PAUSE_FILE)
+
+    def found(self, title):
+        return 200, {"tracks": {"items": [result(title, "Ana Ficticia")]}}
+
+    def test_works_after_the_network_block_for_last_fm(self):
+        with mock.patch.object(requests, "get"):  # put back afterwards
+            ev.block_network()
+            self.assertEqual(self.ask(self.found("Tema 1 200")), (("id of Tema 1 200", "ISRC of Tema 1 200"), 1, False))
+
+    def test_a_server_error_is_tried_again_and_isnt_a_429(self):
+        self.assertEqual(self.ask((502, {}), self.found("Tema 2 502")), (("id of Tema 2 502", "ISRC of Tema 2 502"), 2, False))
+        result, asked, paused = self.ask(*[(503, {})] * 4)
+        self.assertIn("can't be reached", result)
+        self.assertEqual((asked, paused), (4, False))
+
+    def test_a_429_is_sent_once_and_keeps_how_long_to_wait(self):
+        result, asked, paused = self.ask((429, {"error": {"status": 429, "message": "slow down"}}, {"Retry-After": 200_000}))
+        self.assertIn("429", result)
+        self.assertEqual((asked, paused), (1, True))
+        until = datetime.fromisoformat(lib.load_json(rate_limit.PAUSE_FILE)["until"])
+        self.assertAlmostEqual((until - datetime.now()).total_seconds(), 200_000, delta=60)
 
 
 class WholeMix(Offline):

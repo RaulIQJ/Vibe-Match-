@@ -3,9 +3,11 @@
 They use made-up songs, temporary folders and a temporary database, so the real vibematch.db is never touched.
 Nothing here can reach the internet: any attempt fails loudly.
 """
+import atexit
 import contextlib
 import io
 import os
+import shutil
 import socket
 import sys
 import tempfile
@@ -14,7 +16,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 
 # Anything that falls back on the default database gets this one instead
-os.environ["VIBEMATCH_DB"] = os.path.join(tempfile.mkdtemp(prefix="vibematch-tests-"), "tests.db")
+_folder = tempfile.mkdtemp(prefix="vibematch-tests-")
+atexit.register(shutil.rmtree, _folder, ignore_errors=True)
+os.environ["VIBEMATCH_DB"] = os.path.join(_folder, "tests.db")
 # Set before the scripts load .env, which doesn't replace values that exist: the real keys never get used
 for key in ("SPOTIPY_CLIENT_ID", "SPOTIPY_CLIENT_SECRET", "LASTFM_API_KEY"):
     os.environ[key] = "fake-key-for-tests"
