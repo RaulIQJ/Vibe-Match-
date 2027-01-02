@@ -1,0 +1,9 @@
+# The pages are for this computer only: no access from the network, no "Deploy" button, no usage statistics to Streamlit
+[server]
+address = "localhost"
+
+[client]
+toolbarMode = "viewer"
+
+[browser]
+gatherUsageStats = false
