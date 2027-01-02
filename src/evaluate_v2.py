@@ -1,8 +1,9 @@
 """Offline evaluation V2 of Similar Songs, on my library. Plan and rules: notes/EVAL_PLAN_V2.md
 
-Usage: python src/evaluate_v2.py check            run every check, show no results (--only dev / --only folds: half of it)
+Usage: python src/evaluate_v2.py check            run every check, show no results (--only dev/folds/merging: one part)
        python src/evaluate_v2.py dev              development run: likes before 2025 predict 2025 likes
        python src/evaluate_v2.py folds            4 random folds over likes before 2026 (supporting evidence)
+       python src/evaluate_v2.py merging          V2.1: compare ways to merge the queries' lists, on folds and dev
        python src/evaluate_v2.py test --final     the date test: likes before 2026 predict 2026 likes. Runs ONCE.
 
 Offline. The methods, ranking and artist draws come from evaluate.py, so V2 measures the same scorer.
@@ -36,6 +37,12 @@ HIDDEN_PER_ARTIST = 3
 LISTED_PER_ARTIST = 4    # in the merged top 200, for every method
 FINAL_WEIGHTS = (0.5, 0.4, 0.1, 0.6, 0.4)
 
+# V2.1, fixed on 2027-01-01 after seeing the dev and fold results, with the date test unseen.
+# Ways to merge all queries' lists into one. The first one a method can use is its current rule.
+RULES = {"score": "best score", "position": "best position", "fusion": "rank fusion", "top3": "mean of top 3"}
+NEEDS_SCORE = {"score", "top3"}
+FUSION_CONSTANT = 60
+
 SCORER = f"Similar Songs {W_TRACK}/{W_ARTIST}/{W_POPULAR}"
 DECIDING = (ev.NO_SIGNAL, ev.CAPPED)
 REFERENCE = ("Most popular", "Random")  # Similar Songs must also find more songs than these
@@ -43,6 +50,7 @@ REFERENCE = ("Most popular", "Random")  # Similar Songs must also find more song
 FOLD_ROLES = [f"fold{n}" for n in range(1, N_FOLDS + 1)]
 PLANNED = {"dev": {"query": 535, "hidden": 168}, "test": {"query": 817, "hidden": 163, "candidate": 3906}}
 V1_FOLD_FOUND = (10, 2, 3)  # songs V1 found on its 4 folds: Similar Songs, no track signal, same artist capped
+V2_FOUND = {"folds": (207, 188, 255, 255, 70), "dev": (55, 53, 59, 60, 18)}  # with the current rules, in table order
 
 
 # ---------------------------------------------------------------- my library -> one role per catalog song
@@ -144,42 +152,77 @@ def make_fold(split, run):
 
 # ---------------------------------------------------------------- merged lists
 
-def merge(method, fold, labels, k=K, limit=LISTED_PER_ARTIST, by_position=False):
-    """One list for the whole fold: each song's best score over all queries, at most `limit` per artist.
+def rules_for(method):
+    """The merge rules a method can use, current one first. Methods without a score can't use score rules."""
+    return [rule for rule in RULES if method["score"] or rule not in NEEDS_SCORE]
 
-    The same-artist methods have no score, so they use a song's best position in any query's list.
-    by_position=True does that for every method, which makes the comparison like for like.
+
+def query_lists(method, fold, labels, k=K):
+    """Each query's own top k, with the method's own limit per artist."""
+    return [pick_top(method["order"](q, fold["candidates"]), labels, k, method["cap"]) for q in fold["queries"]]
+
+
+def merge(method, fold, labels, k=K, limit=LISTED_PER_ARTIST, rule=None, lists=None):
+    """One list for the whole fold: score each song over all queries, then keep at most `limit` per artist.
+
+    rule: a key of RULES (default: the method's current rule). lists: query_lists(), if already worked out.
+    Rounding makes songs with equal sums tie exactly, so that listeners really break the tie.
     """
-    candidates = fold["candidates"]
-    if method["score"] and not by_position:
-        best = np.max([method["score"](q) for q in fold["queries"]], axis=0)
+    rule = rule or rules_for(method)[0]
+    if rule in NEEDS_SCORE:
+        scores = np.array([method["score"](q) for q in fold["queries"]])
+        if rule == "score":
+            merged = scores.max(axis=0)
+        else:  # with fewer than 3 queries, the missing scores count as 0
+            merged = np.round(np.partition(scores, -min(3, len(scores)), axis=0)[-3:].sum(axis=0) / 3, 12)
     else:
-        best = np.full(len(labels), -np.inf)
-        for q in fold["queries"]:
-            picks = pick_top(method["order"](q, candidates), labels, k, method["cap"])
-            best[picks] = np.maximum(best[picks], -np.arange(len(picks)))
-    return np.array(pick_top(ev.rank(best, candidates), labels, k, limit))
+        lists = query_lists(method, fold, labels, k) if lists is None else lists
+        merged = np.full(len(labels), -np.inf if rule == "position" else 0.0)
+        for picks in lists:
+            if rule == "position":
+                merged[picks] = np.maximum(merged[picks], -np.arange(len(picks)))
+            else:
+                merged[picks] += 1 / (FUSION_CONSTANT + 1 + np.arange(len(picks)))  # the first song has rank 1
+        merged = np.round(merged, 12)
+    return np.array(pick_top(ev.rank(merged, fold["candidates"]), labels, k, limit))
 
 
-def run_methods(catalog, folds, by_position=False, with_tops=True):
+def run_random(folds, labels, with_tops=True):
+    """20 random lists per fold; results are averaged over them."""
+    rngs = [np.random.default_rng([SEED, seed]) for seed in range(ev.RANDOM_SEEDS)]
+    return {
+        "merged": [[np.array(pick_top(rng.permutation(f["candidates"]), labels, K, LISTED_PER_ARTIST)) for rng in rngs]
+                   for f in folds],
+        "tops": [[rngs[0].choice(f["candidates"], ev.K, replace=False) for _ in f["queries"]] if with_tops else []
+                 for f in folds]}
+
+
+def run_methods(catalog, folds, rules=None, with_tops=True):
     """name -> {"merged": [[list, ...] per fold], "tops": [[top 10 per query] per fold]}.
 
-    Every method has one merged list per fold, except Random, which has 20 (results are averaged over them).
+    rules: method name -> merge rule (default: every method's current rule).
+    Every method has one merged list per fold, except Random, which has 20.
     """
     labels = artist_labels(catalog["tracks"]).to_numpy()
     runs = {}
     for name, method in ev.make_methods(catalog, with_scorer=True).items():
         runs[name] = {
-            "merged": [[merge(method, f, labels, by_position=by_position)] for f in folds],
-            "tops": [[pick_top(method["order"](q, f["candidates"]), labels, ev.K, method["cap"])
-                      for q in f["queries"]] if with_tops else [] for f in folds]}
+            "merged": [[merge(method, f, labels, rule=(rules or {}).get(name))] for f in folds],
+            "tops": [query_lists(method, f, labels, ev.K) if with_tops else [] for f in folds]}
+    runs["Random"] = run_random(folds, labels, with_tops)
+    return runs
 
-    rngs = [np.random.default_rng([SEED, seed]) for seed in range(ev.RANDOM_SEEDS)]
-    runs["Random"] = {
-        "merged": [[np.array(pick_top(rng.permutation(f["candidates"]), labels, K, LISTED_PER_ARTIST)) for rng in rngs]
-                   for f in folds],
-        "tops": [[rngs[0].choice(f["candidates"], ev.K, replace=False) for _ in f["queries"]] if with_tops else []
-                 for f in folds]}
+
+def run_rules(catalog, folds):
+    """(method, rule) -> run, for every merge rule each method can use. Random has nothing to merge."""
+    labels = artist_labels(catalog["tracks"]).to_numpy()
+    runs = {}
+    for name, method in ev.make_methods(catalog, with_scorer=True).items():
+        lists = [query_lists(method, f, labels) for f in folds]
+        for rule in rules_for(method):
+            runs[name, rule] = {"merged": [[merge(method, f, labels, rule=rule, lists=ls)] for f, ls in zip(folds, lists)],
+                                "tops": [[] for _ in folds]}
+    runs["Random", None] = run_random(folds, labels, with_tops=False)
     return runs
 
 
@@ -190,10 +233,14 @@ def count_found(lists, songs, k=K):
     return float(np.mean([np.isin(songs, one[:k]).sum() for one in lists]))
 
 
+def total_found(run, folds):
+    return sum(count_found(ls, f["held"]) for ls, f in zip(run["merged"], folds))
+
+
 def summarize(run, folds, labels, log_listeners):
     """The table row for one method. Folds are added up: songs found / songs hidden."""
     lists = run["merged"]
-    found = sum(count_found(ls, f["held"]) for ls, f in zip(lists, folds))
+    found = total_found(run, folds)
     hidden = sum(len(f["held"]) for f in folds)
     row = {"found": found, "hidden": hidden, "recall": found / hidden if hidden else 0.0,
            "precision": sum(count_found(ls, f["held"], TOP) for ls, f in zip(lists, folds)) / (TOP * len(folds)),
@@ -306,6 +353,121 @@ def verdict(found, bounds):
     if all(low > 0 for low, _ in bounds.values()) and all(found[SCORER] > found[name] for name in REFERENCE):
         return "SUCCESS"
     return "INCONCLUSIVE"
+
+
+# ---------------------------------------------------------------- V2.1: choosing how to merge
+
+def best_rule(found):
+    """The rule that found the most songs. Ties go to the earliest, and the current rule always comes first."""
+    return max(found, key=found.get)
+
+
+def settle_rules(tracks, groups, runs):
+    """Apply the V2.1 rules. groups and runs: "folds" and "dev". Nothing here knows about the date test.
+
+    Returns the merge rule per method, and how Similar Songs' rule was decided.
+    """
+    found = {key: {} for key in groups}
+    for key, folds in groups.items():
+        for (name, rule), run in runs[key].items():
+            found[key].setdefault(name, {})[rule] = total_found(run, folds)
+
+    rules = {name: best_rule(per_rule) for name, per_rule in found["folds"].items()}  # each baseline's strongest
+    current, candidate = next(iter(found["folds"][SCORER])), rules[SCORER]
+    gain = bootstrap(tracks, groups["folds"], runs["folds"][SCORER, candidate], runs["folds"][SCORER, current])
+    on_dev = found["dev"][SCORER]
+    adopted = candidate != current and gain[1] > 0 and on_dev[candidate] >= on_dev[current]
+    rules[SCORER] = candidate if adopted else current
+
+    ahead = {key: {other: found[key][SCORER][rules[SCORER]] - found[key][other][rules[other]] for other in DECIDING}
+             for key in groups}
+    return {"rules": rules, "current": current, "candidate": candidate, "adopted": adopted, "gain": gain,
+            "on_dev": (on_dev[candidate], on_dev[current]), "ahead": ahead,
+            "recommend": all(lead > 0 for leads in ahead.values() for lead in leads.values())}
+
+
+def rule_table(runs, folds, labels, rules):
+    lines = [f"  {'method':38} {'merged by':14} {'found':>12} {'recall@200':>10} {'prec@50':>8} {'artists':>8}"
+             + (f"   {'found per fold'}" if len(folds) > 1 else "")]
+    for (name, rule), run in runs.items():
+        row = summarize(run, folds, labels, np.zeros(len(labels)))
+        number = (lambda n: f"{n:.1f}") if rule is None else (lambda n: f"{n:.0f}")
+        per_fold = " / ".join(number(count_found(ls, f["held"])) for ls, f in zip(run["merged"], folds))
+        lines.append(f"{'*' if rules[name] == rule else ' '} {name:38} {RULES.get(rule, '-'):14} "
+                     f"{number(row['found']) + ' of ' + str(row['hidden']):>12} {row['recall']:>10.1%} "
+                     f"{row['precision']:>8.1%} {row['artists']:>8.0f}" + (f"   {per_fold}" if len(folds) > 1 else ""))
+    return lines
+
+
+def rule_intervals(tracks, runs, folds, rules, mine):
+    """Similar Songs merged by `mine`, against each baseline's strongest version."""
+    lines = []
+    for name, rule in rules.items():
+        if name in (SCORER, "Random"):  # Random has 20 lists, so "found only by" makes no sense for it
+            continue
+        diff, low, high, ours, theirs = bootstrap(tracks, folds, runs[SCORER, mine], runs[name, rule])
+        lines.append(f"  {name + ' (' + RULES[rule] + ')':54} {diff * 100:+5.1f} points  [95%: {low * 100:+.1f} to "
+                     f"{high * 100:+.1f}]  only us {ours}, only it {theirs}{'' if name in DECIDING else '  (reference)'}")
+    return lines
+
+
+def diagnosis(tracks, split, runs, folds, rules):
+    """Where the found songs come from. Doesn't decide anything."""
+    groups = slices(tracks, split, folds)
+    known, new = groups["artist already in my queries"], groups["artist new to my queries"]
+    same = runs[ev.CAPPED, rules[ev.CAPPED]]["merged"]
+    lines = [f"  {'':54} {'known artist':>12} {'new artist':>11}",
+             f"  {'hidden songs':54} {sum(map(len, known)):>12} {sum(map(len, new)):>11}"]
+    for (name, rule), run in runs.items():
+        if name == SCORER or rule == rules[name]:
+            counts = [sum(count_found(ls, ids) for ls, ids in zip(run["merged"], group)) for group in (known, new)]
+            lines.append(f"  {name + ' (' + RULES.get(rule, '-') + ')':54} {counts[0]:>12.4g} {counts[1]:>11.4g}")
+    lines.append(f"  {'overlap with Same artist, capped (' + RULES[rules[ev.CAPPED]] + ')':54} "
+                 f"{'both':>12} {'only us':>11} {'only it':>8}")
+    for (name, rule), run in runs.items():
+        if name == SCORER:
+            ours = np.concatenate([np.isin(f["held"], ls[0]) for f, ls in zip(folds, run["merged"])])
+            theirs = np.concatenate([np.isin(f["held"], ls[0]) for f, ls in zip(folds, same)])
+            lines.append(f"  {name + ' (' + RULES[rule] + ')':54} {(ours & theirs).sum():>12} "
+                         f"{(ours & ~theirs).sum():>11} {(~ours & theirs).sum():>8}")
+    return lines
+
+
+def merging_report(tracks, split, groups, runs):
+    """Every method under every merge rule, the choice, the intervals, and the diagnosis."""
+    labels = artist_labels(tracks).to_numpy()
+    choice = settle_rules(tracks, groups, runs)
+    rules = choice["rules"]
+    title = {"folds": "RANDOM FOLDS (4 combined)", "dev": "DEVELOPMENT RUN"}
+    lines = ["V2.1 MERGING. Chosen on runs already seen; the date test is not used. * = version used below."]
+    for key, folds in groups.items():
+        lines += ["", f"--- {title[key]}", *rule_table(runs[key], folds, labels, rules)]
+
+    diff, low, high, more, fewer = choice["gain"]
+    lines += ["", "--- Similar Songs' merge rule",
+              f"  most songs on the folds: {RULES[choice['candidate']]} (current: {RULES[choice['current']]})"]
+    if choice["candidate"] != choice["current"]:
+        lines += [f"  gain on the folds: {diff * 100:+.1f} points [95%: {low * 100:+.1f} to {high * 100:+.1f}], "
+                  f"{more} songs gained, {fewer} lost -> {'above 0' if low > 0 else 'NOT above 0'}",
+                  "  on the development run: {:.0f} songs vs {:.0f} -> {}".format(
+                      *choice["on_dev"], "no fewer" if choice["on_dev"][0] >= choice["on_dev"][1] else "FEWER")]
+    lines.append(f"  {'ADOPTED' if choice['adopted'] else 'NOT ADOPTED'}: Similar Songs uses {RULES[rules[SCORER]]}")
+
+    shown = [rules[SCORER]] + ([choice["candidate"]] if choice["candidate"] != rules[SCORER] else [])
+    for mine in shown:
+        for key, folds in groups.items():
+            note = "" if mine == rules[SCORER] else " (not adopted, for information)"
+            lines += ["", f"--- {title[key]}: recall@200, Similar Songs by {RULES[mine]}{note} minus each baseline's strongest version",
+                      *rule_intervals(tracks, runs[key], folds, rules, mine)]
+
+    lines += ["", "--- Open the date test?"]
+    for key, leads in choice["ahead"].items():
+        lines += [f"  {title[key]}: {lead:+.0f} songs against {other}" for other, lead in leads.items()]
+    lines.append(f"  {'RECOMMENDED' if choice['recommend'] else 'NOT RECOMMENDED'}: Similar Songs must find more songs than "
+                 "both on both runs")
+    for key, folds in groups.items():
+        lines += ["", f"--- {title[key]}: diagnosis, doesn't decide", *diagnosis(tracks, split, runs[key], folds, rules)]
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- checks
@@ -438,14 +600,86 @@ def check_metrics(catalog, history, groups):
     ev.check("the new code gives V1's known fold counts", found == V1_FOLD_FOUND, f"{found} of 49")
 
 
+def check_merging(catalog, groups):
+    """Checks on the merge rules. Prints no count that hasn't been seen before."""
+    tracks = catalog["tracks"]
+    labels = artist_labels(tracks).to_numpy()
+
+    # Small enough to work out by hand: 4 songs by 4 artists, 3 queries. Scores are per query, per song
+    scores = np.array([[9, 8, 1, 0], [0, 8, 7, 1], [0, 8, 7, 2]], dtype=float)
+    toy = {"score": lambda q: scores[q], "order": lambda q, c: ev.rank(scores[q], c), "cap": None}
+    fold = {"queries": [0, 1, 2], "candidates": np.arange(4)}
+    want = {"score": [0, 1, 2, 3],     # best scores 9, 8, 7, 2
+            "position": [0, 1, 2, 3],  # best positions 1, 1, 2, 3; songs 0 and 1 tie, listener order decides
+            "fusion": [1, 2, 0, 3],    # ranks 1/4/4, 2/1/1, 3/2/2, 4/3/3
+            "top3": [1, 2, 0, 3]}      # means 3, 8, 5, 1
+    ev.check("each merge rule gets a hand-worked example right",
+             all(merge(toy, fold, np.array(list("abcd")), k=4, rule=rule).tolist() == w for rule, w in want.items()))
+    two = {**fold, "queries": [0, 1]}  # means of top 3 with one score missing: 3, 5.33, 2.67, 0.33
+    ev.check("a missing score counts as 0", merge(toy, two, np.array(list("abcd")), k=4, rule="top3").tolist() == [1, 0, 2, 3])
+    ev.check("ties keep the current rule, then follow the plan's order",
+             best_rule({"score": 5, "position": 5, "top3": 4}) == "score"
+             and best_rule({"score": 4, "position": 3, "fusion": 5, "top3": 5}) == "fusion")
+
+    for name, folds in groups.items():
+        runs, again = run_rules(catalog, folds), run_rules(catalog, folds)
+        ev.check(f"{name}: every method has the planned merge rules",
+                 {n: [r for m, r in runs if m == n] for n, _ in runs}
+                 == {n: [None] if n == "Random" else ["position", "fusion"] if n.startswith("Same artist") else list(RULES)
+                     for n in (SCORER, *DECIDING, "Same artist, uncapped", "Most popular", "Random")})
+        current = {n: runs[n, r] for n, r in reversed(runs)}  # reversed, so each method's first rule wins
+        found = tuple(int(total_found(current[n], folds)) for n in dict.fromkeys(n for n, _ in runs) if n != "Random")
+        ev.check(f"{name}: the current rules still give the V2 counts", found == V2_FOUND[name], f"{found}")
+        ev.check(f"{name}: same seed gives identical lists under every rule",
+                 all(np.array_equal(a, b) for key in runs
+                     for x, y in zip(runs[key]["merged"], again[key]["merged"]) for a, b in zip(x, y)))
+        check_lists(runs, folds, labels)
+        popular = [runs["Most popular", rule]["merged"] for rule in RULES]
+        ev.check(f"{name}: 'Most popular' is the same under every rule (all its queries agree)",
+                 all(np.array_equal(a[0], b[0]) for other in popular[1:] for a, b in zip(popular[0], other)))
+        perfect = True
+        for f in folds:
+            hit = np.isin(np.arange(len(tracks)), f["held"]).astype(float)
+            oracle = {"score": lambda q: hit, "order": lambda q, c: ev.rank(hit, c), "cap": None}
+            perfect &= all(np.isin(f["held"], merge(oracle, f, labels, rule=rule)).all() for rule in RULES)
+        ev.check(f"{name}: an oracle scores 100% under every rule", perfect)
+
+
 # ---------------------------------------------------------------- main
+
+def run_text(catalog, split, run, folds, rules=None):
+    """Score one run with the given merge rules and return the full report."""
+    tracks = catalog["tracks"]
+    labels = artist_labels(tracks).to_numpy()
+    runs = run_methods(catalog, folds, rules)
+    check_lists(runs, folds, labels)
+    title = {"dev": "DEVELOPMENT RUN: likes before 2025 predict 2025 likes. Checks the code; doesn't decide.",
+             "folds": "RANDOM FOLDS: likes before 2026. Supporting evidence; doesn't decide.",
+             "test": "DATE TEST: likes before 2026 predict 2026 likes. Scored once; final."}[run]
+    text = f"{title}\n\n{report(catalog, split, folds, runs, FOLD_ROLES)}"
+    if rules:
+        text += "\n\nMerge rules (V2.1): " + "; ".join(f"{name}: {RULES[rule]}" for name, rule in rules.items() if rule)
+
+    if run != "folds":
+        by_position = run_methods(catalog, folds, {name: "position" for name in runs}, with_tops=False)
+        check_lists(by_position, folds, labels)
+        log_listeners = np.log1p(tracks["listeners"].to_numpy(dtype=float))
+        text += "\n\n" + "\n".join(["--- the same, with every method merged by best position (like for like; doesn't decide)",
+                                    *table(by_position, folds, labels, log_listeners),
+                                    *intervals(tracks, by_position, folds)])
+    if run == "test":
+        found = {name: total_found(runs[name], folds) for name in runs}
+        bounds = {other: bootstrap(tracks, folds, runs[SCORER], runs[other])[1:3] for other in DECIDING}
+        text += f"\n\nSuccess rule: {verdict(found, bounds)}"
+    return text
+
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser()
-    parser.add_argument("run", choices=["check", "dev", "folds", "test"])
+    parser.add_argument("run", choices=["check", "dev", "folds", "merging", "test"])
     parser.add_argument("--final", action="store_true", help="needed for 'test', which can only run once")
-    parser.add_argument("--only", choices=["dev", "folds"], help="with 'check': test the metric code on one run only")
+    parser.add_argument("--only", choices=["dev", "folds", "merging"], help="with 'check': run one part")
     args = parser.parse_args()
 
     if args.only and args.run != "check":
@@ -463,37 +697,34 @@ def main():
     tracks = catalog["tracks"]
     labels = artist_labels(tracks).to_numpy()
     split = load_split(tracks, history)
-    groups = {"dev": [make_fold(split, "dev")], "folds": [make_fold(split, run) for run in FOLD_ROLES]}
+    groups = {"folds": [make_fold(split, run) for run in FOLD_ROLES], "dev": [make_fold(split, "dev")]}
 
     print(f"Split file fingerprint: {split_fingerprint()}\nChecks:")
     check_split(tracks, split)
     if args.run == "check":
-        check_metrics(catalog, history, {name: groups[name] for name in ([args.only] if args.only else groups)})
-        print("All checks passed" + (f" (metric code: {args.only} only)" if args.only else "")
+        if args.only != "merging":
+            check_metrics(catalog, history, {name: groups[name] for name in ([args.only] if args.only else groups)})
+        if args.only in (None, "merging"):
+            check_merging(catalog, groups)
+        print("All checks passed" + (f" (part: {args.only})" if args.only else "")
               + ". No results shown, and the date test was not scored.")
         return
 
-    folds = groups[args.run] if args.run != "test" else [make_fold(split, "test")]
-    runs = run_methods(catalog, folds)
-    check_lists(runs, folds, labels)
-    title = {"dev": "DEVELOPMENT RUN: likes before 2025 predict 2025 likes. Checks the code; doesn't decide.",
-             "folds": "RANDOM FOLDS: likes before 2026. Supporting evidence; doesn't decide.",
-             "test": "DATE TEST: likes before 2026 predict 2026 likes. Scored once; final."}[args.run]
-    text = f"{title}\n\n{report(catalog, split, folds, runs, FOLD_ROLES)}"
+    if args.run == "merging":
+        runs = {key: run_rules(catalog, groups[key]) for key in groups}
+        for key in groups:
+            check_lists(runs[key], groups[key], labels)
+        print("\n" + merging_report(tracks, split, groups, runs))
+        return
+    if args.run != "test":
+        print("\n" + run_text(catalog, split, args.run, groups[args.run]))
+        return
 
-    if args.run != "folds":
-        by_position = run_methods(catalog, folds, by_position=True, with_tops=False)
-        check_lists(by_position, folds, labels)
-        log_listeners = np.log1p(tracks["listeners"].to_numpy(dtype=float))
-        text += "\n\n" + "\n".join(["--- the same, with every method merged by best position (like for like; doesn't decide)",
-                                    *table(by_position, folds, labels, log_listeners),
-                                    *intervals(tracks, by_position, folds)])
-    if args.run == "test":
-        found = {name: summarize(runs[name], folds, labels, np.zeros(len(tracks)))["found"] for name in runs}
-        bounds = {other: bootstrap(tracks, folds, runs[SCORER], runs[other])[1:3] for other in DECIDING}
-        text += f"\n\nSuccess rule: {verdict(found, bounds)}"
-        with open(RESULT_TXT, "x", encoding="utf-8") as f:  # "x" refuses to overwrite an earlier result
-            f.write(text + "\n")
+    # The date test. Its merge rules come from the folds and the development run, never from its own result
+    rules = settle_rules(tracks, groups, {key: run_rules(catalog, groups[key]) for key in groups})["rules"]
+    text = run_text(catalog, split, "test", [make_fold(split, "test")], rules)
+    with open(RESULT_TXT, "x", encoding="utf-8") as f:  # "x" refuses to overwrite an earlier result
+        f.write(text + "\n")
     print("\n" + text)
 
 
