@@ -50,11 +50,11 @@ VERSION_WORDS = re.compile(r"""(?<!\w)(?:
     | instrumental | karaoke | a\ ?cappella | a\ ?capella | demo | extended | deluxe | bonus | singles | single\ (?:version|edit)
     | (?:alt|alternate)\ take | take\ \d+ | explicit | originale? | official | oficial | visualizer
     )(?!\w)""", re.VERBOSE)
-# These only count at the start of the part ("with Drake"), or as the whole part ("Banda", "Con Banda", "Cumbia")
+# These only count at the start of the part ("with Ana"), or as the whole part ("Banda", "Con Banda", "Cumbia")
 STARTS = re.compile(r"(?:with|con|from|&)\s")
 STYLES = r"banda|norten[oa]s?|mariachi|sierren[oa]s?|trio|cumbia|bolero|tololoche|corrido tumbado"
 WHOLE = re.compile(rf"\s*(?:(?:con|en|a|version)\s)?(?:{STYLES}|single)\s*")
-# Without brackets or a dash, only clear cases at the end: "El Aventado ft. Junior H", but not "Grab a Feat"
+# Without brackets or a dash, only clear cases at the end: "Cielo Roto ft. Ana", but not "Grab a Feat"
 LOOSE_FEAT = re.compile(r"(?<=\S)\s+(?:feat|ft|featuring)\b\.?\s+\S.*$")
 LOOSE_END = re.compile(rf"(?<=\S)\s+(?:remix|rmx|en vivo|en directo|sped up|slowed|acoustic|acustic[oa]|remaster\w*"
                        rf"|version (?:{STYLES}|acustica|original|extendida))\s*$")
@@ -71,7 +71,7 @@ def is_version_wording(part):
 
 
 def bare_title(title, artist=""):
-    """The title without version wording: 'Ella (En Vivo) - Remix' -> 'ella'."""
+    """The title without version wording: 'Cielo Roto (En Vivo) - Remix' -> 'cielo roto'."""
     text = re.sub(r"[(\[]([^()\[\]]*)[)\]]?", lambda m: " " if is_version_wording(m[1]) else f" {m[1]} ", plain(title))
     parts = re.split(r"\s+[-–—]\s+", text.strip())
     while len(parts) > 1 and (is_version_wording(parts[-1]) or not parts[-1].strip()):
