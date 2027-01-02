@@ -20,9 +20,10 @@ import evaluate as ev
 import evaluate_v2 as v2
 import mix_db
 import taste_groups as tg
+import update_likes
 from build_catalog import normalize
 from similar_songs import MAX_PER_ARTIST, artist_labels, pick_top
-from spotify_ids import Miss, OutOfSearches, look_up
+from spotify_ids import LookUp, Miss, SearchStopped
 
 RULES = "2027-01-01"  # version of the mix rules in this file, saved with every mix
 LENGTH = 20
@@ -38,16 +39,16 @@ def load_songs(groups):
     """The catalog and my library, from the saved files. groups: artist -> group."""
     catalog, history = ev.load_data()
     kept, dropped = v2.load_library(catalog["tracks"])
-    return describe_songs(catalog, groups, kept, dropped, history, bl.load_played())
+    return describe_songs(catalog, groups, kept, dropped, history, bl.load_played(), bl.load_removed())
 
 
-def describe_songs(catalog, groups, kept, dropped, history, played):
+def describe_songs(catalog, groups, kept, dropped, history, played, removed):
     """What a mix needs to know: one row per catalog song, in catalog order, plus the codes of songs I know."""
     tracks = catalog["tracks"]
     label = artist_labels(tracks)
     mine = set(kept["song_key"]) | set(history["track_key"])
     my_artists = {normalize(a) for names in [*kept["artists"], *history["artist"]] for a in names.split(";")}
-    blocked = bl.find_blocked(tracks, kept, dropped, history, played)
+    blocked = bl.find_blocked(tracks, kept, dropped, history, played, removed)
     songs = pd.DataFrame({
         "track_key": tracks["track_key"], "title": tracks["track_name"], "artist": tracks["artist"],
         "label": label,  # who the song counts as for the limit per artist
@@ -57,7 +58,7 @@ def describe_songs(catalog, groups, kept, dropped, history, played):
         "blocked": tracks["track_key"].isin(set(blocked["track_key"])),
         "new_artist": ~label.map(normalize).isin(my_artists),  # no song in my library, and not credited on one
         "spotify_id": tracks["spotify_id"], "isrc": tracks["isrc"], "spotify_match": tracks["spotify_match"]})
-    return {"catalog": catalog, "songs": songs, "my_codes": bl.known_codes(kept, dropped, history, played)}
+    return {"catalog": catalog, "songs": songs, "my_codes": bl.known_codes(kept, dropped, history, played, removed)}
 
 
 # ---------------------------------------------------------------- picking 20 songs
@@ -139,7 +140,7 @@ def choose_playable(ranked, labels, new_artist, a_first, find, rng):
 # ---------------------------------------------------------------- one mix, from start to saved
 
 def build_mix(db, taste, mix, look_up):
-    """Build a started mix and save it. If look_up runs out of searches, nothing is saved and the mix stays unfinished."""
+    """Build a started mix and save it. If look_up has to stop, nothing is saved and the mix stays unfinished."""
     catalog, songs = taste["catalog"], taste["songs"]
     earlier = mix_db.get_songs(db)
     shown = {bl.title_key(s["title"], s["artist"]) for s in earlier}
@@ -204,15 +205,19 @@ def build(stage=mix_db.STAGE_1):
                          "stage gets first (notes/DAILY_MIX_PLAN.md, section 5).")
     with closing(mix_db.connect()) as db:
         mix, stage, group = next_mix(db, state["groups"], stage)
-        ev.block_network()  # no Last.fm calls
+        print(update_likes.update())  # raises NotUpdated if it can't: no mix without my latest likes
+        ev.block_network()            # no Last.fm calls from here on
         taste = load_songs({r["artist"]: r["group"] for r in state["artists"]})
         mix = mix or start_mix(db, stage, group)
         name = f"Mix {mix['mix_id']} (stage {stage}, group {group}: {state['names'].get(str(group))})"
+        print(f"Building {name}...")
+        look_up = LookUp()
         try:
             build_mix(db, taste, mix, look_up)
-        except OutOfSearches as stop:
-            raise SystemExit(f"{name} isn't finished: {stop}\nRun the same command again later. It continues where it stopped.")
-        print(f"{name} is ready: {len(mix_db.get_songs(db, mix['mix_id']))} songs.\nRate it with: streamlit run src/rate_app.py")
+        except SearchStopped as stop:
+            raise SystemExit(f"{name} isn't finished: {stop}.\nRun the same command again later. It continues where it stopped.")
+        print(f"{name} is ready: {len(mix_db.get_songs(db, mix['mix_id']))} songs, {look_up.made} Spotify searches.\n"
+              "Rate it with: streamlit run src/rate_app.py")
 
 
 def main():

@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 import tests  # noqa: F401  (sets up the path and blocks the internet)
+import blocklist as bl
 import daily_mix as dm
 import evaluate as ev
 import lastfm
@@ -47,13 +48,14 @@ def world(n_groups=4, artists=16, known=12, songs_each=12, liked_each=3):
     mine = tracks[tracks["liked"]]
     kept = library([(s.track_name, s.artist, f"id {s.track_key}", f"ISRC {s.track_key}") for s in mine.itertuples()])
     history = kept.head(5)[["track_id", "track_name", "artist", "isrc", "track_key"]]
-    played = pd.DataFrame(columns=["track_id", "track_name", "artist"])
+    played, removed = pd.DataFrame(columns=["track_id", "track_name", "artist"]), pd.DataFrame(columns=bl.REMOVED_COLUMNS)
     catalog = {"tracks": tracks.drop(columns="liked"), "sims": {"combined": sims, "lastfm": sims}, "tags": {}}
-    return {"catalog": catalog, "groups": group_of, "kept": kept, "dropped": library([]), "history": history, "played": played}
+    return {"catalog": catalog, "groups": group_of, "kept": kept, "dropped": library([]), "history": history, "played": played,
+            "removed": removed}
 
 
 def describe(w):
-    return dm.describe_songs(w["catalog"], w["groups"], w["kept"], w["dropped"], w["history"], w["played"])
+    return dm.describe_songs(w["catalog"], w["groups"], w["kept"], w["dropped"], w["history"], w["played"], w["removed"])
 
 
 @contextlib.contextmanager

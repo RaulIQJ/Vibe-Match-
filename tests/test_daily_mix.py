@@ -16,7 +16,7 @@ import blocklist as bl
 import daily_mix as dm
 import mix_db
 import taste_groups as tg
-from spotify_ids import Miss, OutOfSearches
+from spotify_ids import Miss, SearchStopped
 
 SLOTS = {"A": 8, "B": 8, "both": 2, "new": 2}
 
@@ -102,7 +102,7 @@ class Replacing(unittest.TestCase):
 
         def find(song):
             if stop_after is not None and len(asked) >= stop_after:
-                raise OutOfSearches("limit")
+                raise SearchStopped("limit")
             asked.append(song)
             if song in unusable:
                 raise Miss("not found")
@@ -131,7 +131,7 @@ class Replacing(unittest.TestCase):
         self.assertNotEqual(asked, [song for song, _ in mix])
 
     def test_running_out_of_searches_stops_everything(self):
-        with self.assertRaises(OutOfSearches):
+        with self.assertRaises(SearchStopped):
             self.run_it(stop_after=3)
 
 
@@ -239,9 +239,9 @@ class Building(unittest.TestCase):
 
             def limited(song):
                 if next(left, None) is None:
-                    raise OutOfSearches("limit")
+                    raise SearchStopped("limit")
                 return self.sometimes_missing(song)
-            with self.assertRaises(OutOfSearches):
+            with self.assertRaises(SearchStopped):
                 dm.build_mix(self.db, self.taste, mix, limited)
             self.assertEqual(mix_db.get_mix(self.db, 1)["status"], "unfinished")
             self.assertEqual([self.db.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("mix_songs", "mix_sources", "lookup_misses")],
@@ -346,10 +346,11 @@ class Gate(unittest.TestCase):
         tg.save_json(tg.GROUPS_JSON, {"status": status, "groups": list(groups), "artists": artists,
                                       "names": {str(g): f"Nombre {g}" for g in groups}})
 
-    def build(self, stage=1, look_up=find_everything):
+    def build(self, stage=1, look_up=find_everything, update=lambda: "Likes are up to date: 2 new."):
+        fake = mock.Mock(side_effect=look_up, made=3)
         with printed() as out, mock.patch.object(dm, "load_songs", lambda groups: describe({**self.world, "groups": groups})), \
-                mock.patch.object(dm, "look_up", look_up), mock.patch.object(dm.ev, "block_network"), \
-                fake_lastfm(self.world["catalog"]["tracks"]):
+                mock.patch.object(dm, "LookUp", lambda: fake), mock.patch.object(dm.ev, "block_network"), \
+                mock.patch.object(dm.update_likes, "update", update), fake_lastfm(self.world["catalog"]["tracks"]):
             dm.build(stage)
         return out()
 
@@ -413,7 +414,7 @@ class Gate(unittest.TestCase):
         self.save_state("passed")
 
         def out_of_searches(song):
-            raise OutOfSearches("the daily limit is used up")
+            raise SearchStopped("the daily limit is used up")
         with self.assertRaises(SystemExit) as stop:
             self.build(look_up=out_of_searches)
         self.assertIn("the daily limit is used up", str(stop.exception))
@@ -421,10 +422,21 @@ class Gate(unittest.TestCase):
         with closing(mix_db.connect()) as db:
             self.assertEqual([(m["mix_id"], m["taste_group"], m["status"]) for m in mix_db.get_mixes(db)], [(1, 1, "ready")])
 
+    def test_no_mix_when_my_likes_cannot_be_updated(self):
+        self.save_state("passed")
+
+        def fail():
+            raise dm.update_likes.NotUpdated("My likes couldn't be updated: no internet")
+        with self.assertRaises(dm.update_likes.NotUpdated):
+            self.build(update=fail)
+        with closing(mix_db.connect()) as db:
+            self.assertEqual(mix_db.get_mixes(db), [])
+
     def test_what_it_prints_gives_nothing_away(self):
         self.save_state("passed")
-        text = self.build()
-        self.assertIn("Mix 1 (stage 1, group 1: Nombre 1) is ready: 20 songs.", text)
+        likes, text = self.build().split("\n", 1)
+        self.assertIn("2 new", likes)  # about my library, not about the mix
+        self.assertIn("Mix 1 (stage 1, group 1: Nombre 1) is ready: 20 songs, 3 Spotify searches.", text)
         with closing(mix_db.connect()) as db:
             songs = mix_db.get_songs(db)
         self.assertFalse([s["title"] for s in songs if s["title"] in text or s["artist"] in text])

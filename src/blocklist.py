@@ -20,6 +20,8 @@ from fetch_library import load_json
 HISTORY_DIR = "data/user/streaming_history"  # put Spotify's "extended streaming history" files here when they arrive
 BLOCKED_MD = "notes/BLOCKED_SONGS.md"        # both hold my listening data, so neither goes into git
 BLOCKED_CSV = "data/user/blocked_songs.csv"
+REMOVED_CSV = "data/user/library_removed.csv"  # songs that left my library; update_likes.py keeps this list
+REMOVED_COLUMNS = ["track_id", "track_name", "artist", "isrc"]
 
 MIN_PLAYED_MS = 30_000
 EXAMPLES = 15
@@ -32,6 +34,7 @@ RULES = {
     "credited": "Same title, by another artist credited on my library song",
     "title": "Same title as a library song, by a different artist",
     "excluded": "Only in the two excluded playlists (or another version of one of those)",
+    "removed": "Was in my library and isn't anymore (or another version of one of those)",
     "played": "Played for 30 seconds or more (or another version of one of those)",
 }
 
@@ -106,6 +109,13 @@ def load_played(folder=None):
     return pd.DataFrame(rows.values(), columns=["track_id", "track_name", "artist"])
 
 
+def load_removed():
+    """Songs that were in my library once. I still know them, so they stay blocked."""
+    if not os.path.exists(REMOVED_CSV):
+        return pd.DataFrame(columns=REMOVED_COLUMNS)
+    return pd.read_csv(REMOVED_CSV, keep_default_na=False)
+
+
 # ---------------------------------------------------------------- the rules
 
 def known_songs(kept, history):
@@ -129,31 +139,35 @@ def by_title(songs):
     return found
 
 
-def find_blocked(tracks, kept, dropped, history, played=None):
+def by_code(songs):
+    """Spotify ID, ISRC or track key -> the song's description. The three can't be confused with each other."""
+    found = {}
+    for s in songs.fillna("").to_dict("records"):
+        for code in (s["track_id"], s.get("isrc"), s.get("track_key"), s.get("song_key")):
+            if code:
+                found.setdefault(code, describe(s["track_name"], s.get("artists") or s["artist"]))
+    return found
+
+
+def find_blocked(tracks, kept, dropped, history, played=None, removed=None):
     """One row per blocked catalog song: track_key, rule, and the song of mine that caused it.
 
     kept, dropped: my library and the excluded playlists, from evaluate_v2.load_library. history: my top tracks.
     """
     mine = known_songs(kept, history)
-    by_code = {}  # Spotify ID, ISRC or track key -> my song. The three can't be confused with each other
-    for s in mine.itertuples():
-        for code in (s.track_id, s.isrc, s.track_key, s.song_key):
-            if code:
-                by_code.setdefault(code, describe(s.track_name, s.artists))
-    titles, excluded = by_title(mine), by_title(dropped)
-    played = load_played() if played is None else played
-    played_ids, played_titles = set(played["track_id"]) - {""}, by_title(played)
+    my_codes, titles = by_code(mine), by_title(mine)
+    others = {"excluded": dropped, "removed": load_removed() if removed is None else removed,
+              "played": load_played() if played is None else played}
+    others = {rule: (by_code(songs), by_title(songs)) for rule, songs in others.items()}
 
     rows = []
     for t in tracks.itertuples():
         who, full = normalize(t.artist), words(t.track_name)
         key = title_key(t.track_name, t.artist)
         same_title = titles.get(key, [])
-        same_code = by_code.get(t.spotify_id) or by_code.get(t.isrc)
+        same_code = my_codes.get(t.spotify_id) or my_codes.get(t.isrc)
         version = next((text for main, _, _, text in same_title if main == who), None)
         credited = next((text for _, names, _, text in same_title if who in names), None)
-        left_out = next((text for _, names, _, text in excluded.get(key, []) if who in names), None)
-        heard = next((text for main, _, _, text in played_titles.get(key, []) if main == who), None)
 
         if same_code:
             rule, because = "library", same_code
@@ -161,18 +175,20 @@ def find_blocked(tracks, kept, dropped, history, played=None):
             rule, because = "library", version
         elif version:
             rule, because = "version", version
-        elif t.track_key in by_code:  # the same song under a spelling only the library matching knows
-            rule, because = "library", by_code[t.track_key]
+        elif t.track_key in my_codes:  # the same song under a spelling only the library matching knows
+            rule, because = "library", my_codes[t.track_key]
         elif credited:
             rule, because = "credited", credited
         elif same_title:
             rule, because = "title", same_title[0][3]
-        elif left_out:
-            rule, because = "excluded", left_out
-        elif heard or t.spotify_id in played_ids:
-            rule, because = "played", heard or "the same recording in my streaming history"
-        else:
-            continue
+        else:  # the other lists only block the song itself and the same artist's versions of it
+            for rule, (codes_, titles_) in others.items():
+                because = (codes_.get(t.spotify_id) or codes_.get(t.isrc) or codes_.get(t.track_key)
+                           or next((text for _, names, _, text in titles_.get(key, []) if who in names), None))
+                if because:
+                    break
+            else:
+                continue
         rows.append({"track_key": t.track_key, "track_name": t.track_name, "artist": t.artist, "rule": rule, "because": because})
     return pd.DataFrame(rows, columns=["track_key", "track_name", "artist", "rule", "because"])
 
@@ -183,10 +199,9 @@ def codes(pairs):
     return ({i for i, _ in pairs if isinstance(i, str)} | {c.upper() for _, c in pairs if isinstance(c, str)}) - {""}
 
 
-def known_codes(kept, dropped, history, played):
-    """The codes of every song that find_blocked compares with. For checking a song again once its Spotify ID is known."""
-    lists = [zip(songs["track_id"], songs["isrc"]) for songs in (kept, dropped, history)]
-    return codes(pair for songs in lists for pair in songs) | codes((i, None) for i in played["track_id"])
+def known_codes(*lists):
+    """The codes of every song in these lists. For checking a pick again once its Spotify ID is known."""
+    return codes(pair for songs in lists for pair in zip(songs["track_id"], songs.get("isrc", [None] * len(songs))))
 
 
 def title_keys(tracks):
