@@ -2,13 +2,16 @@
 import os
 import pandas as pd
 import spotipy
+from spotipy.cache_handler import CacheFileHandler
 from spotipy.oauth2 import SpotifyOAuth
 from dotenv import load_dotenv
 
 load_dotenv()
 
 # Permissions we ask the user for (shown on Spotify's login screen)
-SCOPES = "user-top-read user-read-recently-played user-library-read"
+SCOPES = "user-top-read user-read-recently-played user-library-read playlist-read-private"
+# The login has its own file: match_spotify.py's app-only token goes to .cache and would replace it
+TOKEN_CACHE = "data/cache/spotify_user_token.json"
 
 # Spotify's three windows for "top" listening
 TIME_RANGES = {
@@ -18,9 +21,14 @@ TIME_RANGES = {
 }
 
 
+def get_auth():
+    """My user login. The first use opens a browser; later runs reuse the saved token."""
+    os.makedirs(os.path.dirname(TOKEN_CACHE), exist_ok=True)
+    return SpotifyOAuth(scope=SCOPES, cache_handler=CacheFileHandler(cache_path=TOKEN_CACHE))
+
+
 def get_client():
-    """Log in to Spotify. The first run opens a browser; later runs reuse the saved token."""
-    return spotipy.Spotify(auth_manager=SpotifyOAuth(scope=SCOPES))
+    return spotipy.Spotify(auth_manager=get_auth())
 
 
 def fetch_top_tracks(sp):
