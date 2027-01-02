@@ -49,7 +49,7 @@ class RealMixes(unittest.TestCase):
                         mix = dm.build_mix(db, self.taste, mix_db.start_mix(db, 1, group, "2027-01-01", "trial"), look_up)
                         rows = songs.loc[[s["track_key"] for s in mix_db.get_songs(db, mix["mix_id"])]]
                         sources = mix_db.unseal(db.execute("SELECT sealed FROM mix_sources WHERE mix_id = ?", (mix["mix_id"],)).fetchone()[0])
-                        slots = Counter(slot for slot, _, _ in sources["songs"].values())
+                        slots = Counter(slot for slot, *_ in sources["songs"].values())
                         self.assertEqual(len(rows), 20)
                         self.assertTrue((rows["group"] == group).all(), "a song from another group")
                         self.assertEqual(rows["blocked"].sum() + rows["liked"].sum(), 0, "songs I already know")

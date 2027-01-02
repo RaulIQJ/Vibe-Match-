@@ -32,10 +32,11 @@ class Slots(unittest.TestCase):
     def choose(self, a, b, labels=None, new=(150, 151, 152), a_first=True):
         labels = np.arange(200) if labels is None else np.array(labels)
         new_artist = np.isin(np.arange(200), new)
-        mix, shared = dm.choose(ranked(a, b), labels, new_artist, a_first)
+        mix, listed = dm.choose(ranked(a, b), labels, new_artist, a_first)
+        self.assertEqual((listed["A"] + listed["both"], listed["B"] + listed["both"]), (20, 20))
         self.assertEqual(len({song for song, _ in mix}), len(mix))
         self.assertLessEqual(max(Counter(labels[song] for song, _ in mix).values()), 2)
-        return mix, shared
+        return mix, listed["both"]
 
     def songs(self, mix, slot):
         return [song for song, s in mix if s == slot]
@@ -112,7 +113,7 @@ class Replacing(unittest.TestCase):
         return result, asked
 
     def test_the_replacement_comes_from_the_same_source(self):
-        (mix, shared, found, missed), asked = self.run_it(unusable=[10, 12, 31, 0, 150])
+        (mix, _, found, missed), asked = self.run_it(unusable=[10, 12, 31, 0, 150])
         by_slot = defaultdict(list)
         for song, slot in mix:
             by_slot[slot].append(song)
@@ -176,14 +177,14 @@ class Building(unittest.TestCase):
             mix = self.build(group, stage=1 if n < 4 else 2)
             keys = self.rows(mix)
             songs = self.songs.loc[keys]
-            slots = Counter(slot for slot, _, _ in self.sources(mix)["songs"].values())
+            slots = Counter(slot for slot, *_ in self.sources(mix)["songs"].values())
             self.assertEqual((mix["status"], mix["liked_songs"], len(keys)), ("ready", 36, 20))
             self.assertEqual(set(songs["group"]), {group})
             self.assertLessEqual(songs["label"].value_counts().max(), 2)
             self.assertGreaterEqual(songs["new_artist"].sum(), 2)
             self.assertFalse((songs["blocked"] | songs["liked"]).any())
             self.assertEqual((slots["A"], slots["new"], slots.total()), (slots["B"], 2, 20))
-            self.assertEqual(set(self.sources(mix)["songs"]), set(keys))
+            self.assertEqual({key: bool(new) for key, (*_, new) in self.sources(mix)["songs"].items()}, songs["new_artist"].to_dict())
             titles += songs["title_key"].tolist()
         self.assertEqual(len(titles), len(set(titles)))
         recordings = [s["spotify_id"] for s in mix_db.get_songs(self.db)]

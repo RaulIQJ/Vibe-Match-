@@ -2,11 +2,13 @@
 
 Usage: python src/daily_mix.py build              build the next mix of stage 1, or continue an unfinished one
        python src/daily_mix.py build --stage 2    build the next mix of the optional second stage
+       python src/daily_mix.py build --stage 3    one more mix per group, only if mix_results.py asks for it
 
 It refuses until my group check is recorded as passed. It never says which method picked which song: that's only saved
 scrambled (see mix_db.py), for the results script to open when every mix is rated.
 """
 import argparse
+import os
 import sys
 from collections import Counter
 from contextlib import closing
@@ -19,6 +21,7 @@ import blocklist as bl
 import evaluate as ev
 import evaluate_v2 as v2
 import mix_db
+import mix_results
 import taste_groups as tg
 import update_likes
 from build_catalog import normalize
@@ -86,7 +89,7 @@ def rankings(catalog, songs, group, shown=()):
 
 
 def choose(ranked, labels, new_artist, a_first):
-    """Fill the slots of one mix. Returns ([(song, slot), ...], how many songs are on both lists).
+    """Fill the slots of one mix. Returns ([(song, slot), ...], how many songs are only on A's list, only on B's, and on both).
 
     Each method's own list is its top 20 with at most 2 per artist. Songs on both lists say nothing about which method is
     better, so the test only counts songs that are on one of them.
@@ -115,21 +118,21 @@ def choose(ranked, labels, new_artist, a_first):
     add(both, "both", LENGTH - NEW - len(mix))
     add([i for i in ranked["A"] if new_artist[i]], "new", NEW)
     add(both, "both", LENGTH - len(mix))  # only if there weren't enough songs by new artists
-    return mix, len(both)
+    return mix, {"A": len(only["A"]), "B": len(only["B"]), "both": len(both)}
 
 
 def choose_playable(ranked, labels, new_artist, a_first, find, rng):
     """Choose songs and find each one on Spotify. A song that can't be used is replaced by the next one from the same source.
 
-    find(song) returns its Spotify ID and ISRC, or raises Miss. Returns (mix, songs on both lists, found, missed).
+    find(song) returns its Spotify ID and ISRC, or raises Miss. Returns choose()'s two results, the found songs and the missed ones.
     """
     found, missed = {}, {}
     while True:
         left = {m: [i for i in order if i not in missed] for m, order in ranked.items()}
-        mix, shared = choose(left, labels, new_artist, a_first)
+        mix, listed = choose(left, labels, new_artist, a_first)
         slots = {song: slot for song, slot in mix if song not in found}
         if not slots:
-            return mix, shared, found, missed
+            return mix, listed, found, missed
         for song in rng.permutation(sorted(slots)).tolist():  # shuffled, so the order of the searches says nothing
             try:
                 found[song] = find(song)
@@ -159,7 +162,7 @@ def build_mix(db, taste, mix, look_up):
     # The same seed gives the same mix, so an unfinished one continues exactly where it stopped
     coin, search_order, shuffle = np.random.default_rng([int(n) for n in mix["seed"].split("-")]).spawn(3)
     ranked, liked = rankings(catalog, songs, mix["taste_group"], shown)
-    picks, shared, found, missed = choose_playable(ranked, labels, new_artist, bool(coin.integers(2)), find, search_order)
+    picks, listed, found, missed = choose_playable(ranked, labels, new_artist, bool(coin.integers(2)), find, search_order)
     if not picks:
         raise SystemExit(f"Group {mix['taste_group']} has no songs left for a mix. Nothing was saved.")
 
@@ -170,8 +173,8 @@ def build_mix(db, taste, mix, look_up):
         db, mix["mix_id"], liked,
         songs=[{"track_key": key[i], "title": songs.at[i, "title"], "artist": songs.at[i, "artist"],
                 "spotify_id": found[i][0], "isrc": found[i][1]} for i, _ in picks],
-        sources={"songs": {key[i]: [slot, place["A"][i], place["B"][i]] for i, slot in picks},
-                 "on_both_lists": shared, "missed": {key[i]: m["slot"] for i, m in missed.items()}},
+        sources={"songs": {key[i]: [slot, place["A"][i], place["B"][i], int(new_artist[i])] for i, slot in picks},
+                 "listed": listed, "missed": {key[i]: m["slot"] for i, m in missed.items()}},
         misses={key[i]: m["reason"] for i, m in missed.items()}, day=date.today().isoformat())
     return mix_db.get_mix(db, mix["mix_id"])
 
@@ -184,6 +187,8 @@ def start_mix(db, stage, group):
 
 def next_mix(db, groups, stage):
     """What to build now: (the unfinished mix, its stage, its group), or (None, stage, the group with the fewest mixes)."""
+    if os.path.exists(mix_db.result_path(db)):
+        raise SystemExit("The blind test is finished and counted, so it gets no more mixes. See: python src/mix_results.py --final")
     mixes = mix_db.get_mixes(db)
     for mix in mixes:
         if mix["status"] == "unfinished":
@@ -191,9 +196,12 @@ def next_mix(db, groups, stage):
     first = [m for m in mixes if m["stage"] == mix_db.STAGE_1]
     if stage == mix_db.STAGE_2 and sum(mix_db.is_rated(db, m) for m in first) < mix_db.MIXES[mix_db.STAGE_1]:
         raise SystemExit("Stage 2 comes after stage 1: build and rate its 4 mixes first.")
+    if stage == mix_db.EXTRA and not mix_results.extra_round_needed(db):  # refuses by itself before all 16 mixes are rated
+        raise SystemExit("There are enough ratings, so no extra round. See the result: python src/mix_results.py --final")
     done = Counter(m["taste_group"] for m in mixes if m["stage"] == stage)
-    if done.total() >= mix_db.MIXES[stage]:
-        raise SystemExit(f"All {mix_db.MIXES[stage]} mixes of stage {stage} are built. Rate them with: streamlit run src/rate_app.py"
+    planned = mix_db.MIXES.get(stage, len(groups))
+    if done.total() >= planned:
+        raise SystemExit(f"All {planned} mixes of stage {stage} are built. Rate them with: streamlit run src/rate_app.py"
                          + ("\nAfter that, stage 2 is optional: python src/daily_mix.py build --stage 2" if stage == mix_db.STAGE_1 else ""))
     return None, stage, min(groups, key=lambda g: (done[g], g))
 
@@ -224,7 +232,7 @@ def main():
     sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("build").add_argument("--stage", type=int, choices=sorted(mix_db.MIXES), default=mix_db.STAGE_1)
+    commands.add_parser("build").add_argument("--stage", type=int, choices=[*mix_db.MIXES, mix_db.EXTRA], default=mix_db.STAGE_1)
     build(parser.parse_args().stage)
 
 

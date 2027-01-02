@@ -78,20 +78,28 @@ def fake_lastfm(tracks, missing=()):
         yield
 
 
+def quick_db(path):
+    """A test database that doesn't wait for the disk after every answer: 16 rated mixes are about 370 saves."""
+    db = mix_db.connect(path)
+    db.execute("PRAGMA synchronous = OFF")
+    db.execute("PRAGMA journal_mode = MEMORY")
+    return db
+
+
 def find_everything(song):
     """A fake lookup that finds every song, except those the catalog already marks as not found."""
     return from_catalog(song) or (f"new id {song['track_key']}", f"NEW ISRC {song['track_key']}")
 
 
-def add_mix(db, stage=mix_db.STAGE_1, group=1, songs=4, slots=None, title="Tema"):
+def add_mix(db, stage=mix_db.STAGE_1, group=1, songs=4, slots=None, title="Tema", listed=None, missed=None):
     """A finished made-up mix, without building it. slots: where each song came from (default: taking turns)."""
     mix = mix_db.start_mix(db, stage, group, "2027-01-01", "test")
     n = mix["mix_id"]
     slots = slots or ["AB"[i % 2] for i in range(songs)]
     rows = [{"track_key": f"voz {n} {i} :: {title} {i}", "title": f"{title} {n}-{i}", "artist": f"Voz {n} {i}",
              "spotify_id": f"id-{n}-{i}", "isrc": None} for i in range(len(slots))]
-    sources = {"songs": {r["track_key"]: [slot, 1, 1] for r, slot in zip(rows, slots)},
-               "on_both_lists": 20 - 2 * slots.count("A"), "missed": {}}
+    sources = {"songs": {r["track_key"]: [slot, 1, 1, int(slot == "new")] for r, slot in zip(rows, slots)},
+               "listed": listed or {"A": 9, "B": 9, "both": 11}, "missed": missed or {}}
     mix_db.finish_mix(db, n, 10, rows, sources, {}, "2027-01-01")
     return mix_db.get_mix(db, n)
 

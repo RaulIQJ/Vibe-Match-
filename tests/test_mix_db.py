@@ -37,9 +37,9 @@ class Tables(Database):
             json.loads(block)
         keys = [s["track_key"] for s in mix_db.get_songs(self.db, mix["mix_id"])]
         self.assertFalse([k for k in keys if k in block])
-        self.assertEqual([slot for slot, _, _ in mix_db.unseal(block)["songs"].values()], ["A", "B", "both", "new"])
+        self.assertEqual([slot for slot, *_ in mix_db.unseal(block)["songs"].values()], ["A", "B", "both", "new"])
         with open(self.path, "rb") as f:
-            self.assertNotIn(b"on_both_lists", f.read())
+            self.assertNotIn(b"listed", f.read())
 
     def test_a_finished_mix_is_saved_completely_or_not_at_all(self):
         add_mix(self.db)
