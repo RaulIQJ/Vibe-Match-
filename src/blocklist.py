@@ -177,6 +177,18 @@ def find_blocked(tracks, kept, dropped, history, played=None):
     return pd.DataFrame(rows, columns=["track_key", "track_name", "artist", "rule", "because"])
 
 
+def codes(pairs):
+    """The Spotify IDs and ISRCs in (ID, ISRC) pairs, as one set. Two songs that share one are the same recording."""
+    pairs = list(pairs)
+    return ({i for i, _ in pairs if isinstance(i, str)} | {c.upper() for _, c in pairs if isinstance(c, str)}) - {""}
+
+
+def known_codes(kept, dropped, history, played):
+    """The codes of every song that find_blocked compares with. For checking a song again once its Spotify ID is known."""
+    lists = [zip(songs["track_id"], songs["isrc"]) for songs in (kept, dropped, history)]
+    return codes(pair for songs in lists for pair in songs) | codes((i, None) for i in played["track_id"])
+
+
 def title_keys(tracks):
     return pd.Series([title_key(t, a) for t, a in zip(tracks["track_name"], tracks["artist"])], index=tracks.index, dtype=object)
 

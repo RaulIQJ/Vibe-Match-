@@ -109,6 +109,11 @@ class Rules(unittest.TestCase):
         blocked = bl.find_blocked(catalog(("Cielo Roto - Remix", "Los Inventados")), self.kept, self.dropped, self.top, self.none)
         self.assertEqual(blocked["because"].tolist(), ["Cielo Roto — Los Inventados, Ana Ficticia"])
 
+    def test_codes_of_songs_i_know(self):
+        played = pd.DataFrame({"track_id": ["p1", ""], "track_name": ["X", "Y"], "artist": ["A", "B"]})
+        self.assertEqual(bl.known_codes(self.kept, self.dropped, self.top, played), {"id1", "ISRC1", "id9", "ISRC9", "p1"})
+        self.assertEqual(bl.codes([("aB", "us123"), (None, float("nan"))]), {"aB", "US123"})  # IDs care about case, ISRCs don't
+
     def test_one_version_of_each_title(self):
         table = catalog(("Sol (Remix)", "A"), ("Sol", "A"), ("Luna", "B"), ("LUNA", "C"), ("Mar", "D"))
         self.assertEqual(bl.one_version_each(table)["artist"].tolist(), ["A", "B", "D"])
